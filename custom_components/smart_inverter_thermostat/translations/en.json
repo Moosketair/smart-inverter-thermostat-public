@@ -1,0 +1,77 @@
+{
+  "title": "Smart Inverter Thermostat",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Passive heat pump observation",
+        "description": "No commands are sent. Select the heat pump's native climate entity and an independent room probe (not a probe attached to a stove). Group power is electrical power, never heat output or per-split consumption. Report age is HA report age, not proof of physical communication.",
+        "data": {
+          "climate_entity": "Native heat pump",
+          "room_temperature_entity": "Independent room temperature",
+          "group_power_entity": "Outdoor group electrical power (optional)",
+          "outdoor_temperature_entity": "Outdoor temperature (optional)",
+          "reference_entity": "Desired user temperature (optional, independent of the observed heat pump setpoint)",
+          "max_age_seconds": "Maximum HA report age (seconds)"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure passive observation",
+        "description": "Replace sources without changing observer identifiers. Clear optional fields to remove them. No equipment commands.",
+        "data": {
+          "climate_entity": "Native heat pump",
+          "room_temperature_entity": "Independent room temperature",
+          "group_power_entity": "Outdoor group electrical power (optional)",
+          "outdoor_temperature_entity": "Outdoor temperature (optional)",
+          "reference_entity": "Desired user temperature (optional, independent of the observed heat pump setpoint)",
+          "max_age_seconds": "Maximum HA report age (seconds)"
+        }
+      }
+    },
+    "error": {
+      "invalid_capabilities": "The climate capability mask is invalid.",
+      "invalid_age": "Report age must be a finite number between 60 and 86400 seconds.",
+      "entity_missing": "Entity is missing.",
+      "entity_unavailable": "Entity must be available for initial validation.",
+      "invalid_domain": "Unsupported entity type.",
+      "invalid_unit": "An explicit compatible unit is required.",
+      "invalid_device_class": "Select a temperature or electrical power sensor as appropriate.",
+      "invalid_value": "Value is missing, nonfinite or outside the observation sanity bounds.",
+      "unsupported_climate": "Entity must report HVAC modes and target temperature capability.",
+      "already_configured": "This heat pump is already observed.",
+      "duplicate_source": "Each observation role requires a distinct source.",
+      "meter_in_use": "This group meter is already observed. Shared group configuration is not implemented in V0.1-A.",
+      "self_reference": "An observer cannot use another SIT diagnostic as a source."
+    },
+    "abort": {
+      "already_configured": "This heat pump is already observed."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {"title": "Passive history", "menu_options": {"settings": "Collection settings", "import_history": "Import or cancel Recorder history", "export": "Export locally", "recover_history": "Verify storage / explicit legacy migration", "delete_history": "Delete SIT history"}},
+      "settings": {"title": "History collection", "description": "Opt-in local storage. Targets: 48 hours raw, 90 days optimized (5-minute windows and transitions). Independent role budgets and the 128 MiB database cap can shorten retention; diagnostics show retained periods, not continuous coverage. Source selection remains in Reconfigure.", "data": {"history_enabled": "Enable historical collection", "retention_days": "Optimized retention (7–365 days, capacity permitting)"}},
+      "import_history": {"title": "Recorder import", "description": "Read-only, uncertain historical identity. Attribute-only changes are not reconstructed. Requested range, traversed intervals and incomplete reasons: {progress}. A completed request is re-read on explicit retry to find late Recorder rows.", "data": {"days": "Lookback days", "cancel": "Cancel the current import"}},
+      "recover_history": {"title": "Verify storage", "description": "Verify the corpus before resuming writes; never delete damaged data. Legacy migration requires an explicit ownership confirmation and a recognizable clean v1 database at this entry's exact path. Old identities and order remain untrusted.", "data": {"migrate_legacy": "I confirm ownership and request migration of this entry's legacy v1 database"}},
+      "export": {"title": "Local paginated export", "description": "UTC ISO timestamps including Z. Up to 1000 records and 8 MiB per page. Follow the signed next-page HTTP Link or JSON next_cursor within the 10-minute session. Concurrent maintenance may require restarting. Do not sum raw and optimized resolutions. Pseudonyms and relative time do not hide thermal habits.", "data": {"start": "Start (UTC ISO)", "end": "End (UTC ISO)", "format": "Format", "anonymize": "Pseudonymize identifiers", "relative": "Relative timestamps", "roles": "Roles (empty selection: all)", "kinds": "Record types (raw, transition, aggregate)"}},
+      "download": {"title": "Download history", "description": "[Download first page]({download_url}) — signed link valid for two minutes, transferable and replayable. Do not share it. Follow the next-page Link header; complete=true marks the last page. Starting another export replaces the current session."},
+      "delete_history": {"title": "Delete only this entry's SIT history", "description": "Irreversible. Recorder and source entities are never deleted. Collection stops until the next reload; foreign files are preserved.", "data": {"confirm": "Confirm permanent deletion of this entry's SIT history"}}
+    },
+    "error": {"invalid_retention": "Retention must be an integer from 7 to 365.", "invalid_settings": "Invalid settings."},
+    "abort": {"admin_required": "Administrator required.", "history_disabled": "Enable history collection first.", "invalid_period": "Invalid period.", "import_running": "An import is already running.", "import_requested": "Import or cancellation requested. See diagnostics.", "export_auth_required": "Open options from an authenticated administrator session.", "export_done": "Export dialog closed.", "delete_not_confirmed": "No data deleted.", "history_deleted": "SIT data deleted; collection stopped until reload.", "delete_refused": "Deletion refused or incomplete; collection stopped. Inspect storage offline; no automatic reset.", "storage_refused": "Verification or migration refused; data preserved. Inspect storage offline.", "storage_verified": "Storage verified; writes may resume. This does not certify thermal reliability."}
+  },
+  "entity": {
+    "sensor": {
+      "source_health": {"name": "Source health", "state": {"ok": "OK", "degraded": "Degraded", "subscription_error": "Observation error"}},
+      "observed_mode": {"name": "Observed HVAC mode"},
+      "observed_action": {"name": "Reported HVAC action"},
+      "room": {"name": "Observed room temperature"},
+      "setpoint": {"name": "Observed heat pump setpoint"},
+      "target_low": {"name": "Observed lower setpoint"},
+      "target_high": {"name": "Observed upper setpoint"},
+      "internal": {"name": "Heat pump internal temperature"},
+      "outdoor": {"name": "Observed outdoor temperature"},
+      "reference": {"name": "Desired user temperature"},
+      "group_power": {"name": "Outdoor group electrical power"}
+    }
+  }
+}

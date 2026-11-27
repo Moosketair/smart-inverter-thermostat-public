@@ -1,0 +1,77 @@
+{
+  "title": "Smart Inverter Thermostat",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Observation passive d’une PAC",
+        "description": "Aucune commande envoyée. Choisissez l’entité climate native de la PAC et une sonde ambiante indépendante (pas une sonde de poêle). La puissance du groupe est électrique, jamais thermique ni attribuée à chaque split. L’âge porte sur le rapport HA, sans preuve de communication physique.",
+        "data": {
+          "climate_entity": "PAC native",
+          "room_temperature_entity": "Température ambiante indépendante",
+          "group_power_entity": "Puissance électrique du groupe extérieur (facultatif)",
+          "outdoor_temperature_entity": "Température extérieure (facultatif)",
+          "reference_entity": "Température souhaitée par l’utilisateur (facultatif, distincte de la consigne PAC observée)",
+          "max_age_seconds": "Âge maximal du rapport HA (secondes)"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigurer l’observation passive",
+        "description": "Remplacez les sources sans changer les identifiants de l’observateur. Videz les champs facultatifs pour les retirer. Aucune commande aux équipements.",
+        "data": {
+          "climate_entity": "PAC native",
+          "room_temperature_entity": "Température ambiante indépendante",
+          "group_power_entity": "Puissance électrique du groupe extérieur (facultatif)",
+          "outdoor_temperature_entity": "Température extérieure (facultatif)",
+          "reference_entity": "Température souhaitée par l’utilisateur (facultatif, distincte de la consigne PAC observée)",
+          "max_age_seconds": "Âge maximal du rapport HA (secondes)"
+        }
+      }
+    },
+    "error": {
+      "invalid_capabilities": "Le masque des capacités climate est invalide.",
+      "invalid_age": "L’âge maximal doit être un nombre fini entre 60 et 86400 secondes.",
+      "entity_missing": "L’entité est absente.",
+      "entity_unavailable": "L’entité doit être disponible pour la validation initiale.",
+      "invalid_domain": "Ce type d’entité n’est pas pris en charge.",
+      "invalid_unit": "Une unité explicite et compatible est nécessaire.",
+      "invalid_device_class": "Sélectionnez un capteur de température ou de puissance électrique selon le champ.",
+      "invalid_value": "Valeur absente, non finie ou hors des bornes de plausibilité d’observation.",
+      "unsupported_climate": "L’entité doit déclarer ses modes thermiques et une capacité de consigne.",
+      "already_configured": "Cette PAC est déjà observée.",
+      "duplicate_source": "Chaque rôle d’observation exige une source distincte.",
+      "meter_in_use": "Ce compteur de groupe est déjà observé. La configuration de groupe partagé n’est pas implémentée en V0.1-A.",
+      "self_reference": "Un observateur ne peut pas utiliser un diagnostic SIT comme source."
+    },
+    "abort": {
+      "already_configured": "Cette PAC est déjà observée."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {"title": "Historique passif", "menu_options": {"settings": "Paramètres de collecte", "import_history": "Importer ou annuler Recorder", "export": "Exporter localement", "recover_history": "Vérifier le stockage / migration explicite", "delete_history": "Supprimer l’historique SIT"}},
+      "settings": {"title": "Collecte historique", "description": "Stockage local sur activation explicite. Objectifs : 48 h brutes et 90 jours optimisés (fenêtres de 5 minutes et transitions). Les budgets par rôle et le plafond de 128 Mio peuvent réduire la durée ; les diagnostics indiquent les périodes conservées, sans preuve de continuité. Sources dans Reconfigurer.", "data": {"history_enabled": "Activer la collecte historique", "retention_days": "Conservation optimisée (7–365 jours, selon capacité)"}},
+      "import_history": {"title": "Import Recorder", "description": "Lecture seule, identité historique incertaine. Les attributs seuls ne sont pas reconstitués. Période demandée, intervalles parcourus et raisons d’incomplétude : {progress}. Une demande terminée est relue sur relance explicite pour retrouver les lignes Recorder tardives.", "data": {"days": "Nombre de jours antérieurs", "cancel": "Annuler l’import en cours"}},
+      "recover_history": {"title": "Vérifier le stockage", "description": "Vérifier le corpus avant reprise des écritures, sans effacer de données endommagées. La migration exige une confirmation de propriété et une base v1 reconnaissable, fermée proprement, au chemin exact de cette entrée. Identités et ordre anciens restent non fiables.", "data": {"migrate_legacy": "Je confirme la propriété et demande la migration de l’ancienne base v1 de cette entrée"}},
+      "export": {"title": "Export local paginé", "description": "Dates ISO UTC avec Z. Maximum 1000 enregistrements et 8 Mio par page. Suivre le lien HTTP Link signé ou le next_cursor JSON durant la session de 10 minutes. Une maintenance concurrente peut imposer un redémarrage. Ne pas additionner brut et optimisé. Les pseudonymes et dates relatives ne masquent pas les habitudes thermiques.", "data": {"start": "Début (ISO UTC)", "end": "Fin (ISO UTC)", "format": "Format", "anonymize": "Pseudonymiser les identifiants", "relative": "Horodatages relatifs", "roles": "Rôles (sélection vide : tous)", "kinds": "Types (raw : brut, transition, aggregate : agrégat)"}},
+      "download": {"title": "Télécharger l’historique", "description": "[Télécharger la première page]({download_url}) — lien signé valable deux minutes, transmissible et rejouable. Ne pas le partager. Suivre l’en-tête Link pour la suite ; complete=true indique la dernière page. Un nouvel export remplace la session courante."},
+      "delete_history": {"title": "Supprimer uniquement l’historique SIT de cette entrée", "description": "Irréversible. Recorder et les sources ne sont jamais supprimés. Collecte arrêtée jusqu’au prochain rechargement; fichiers étrangers conservés.", "data": {"confirm": "Confirmer la suppression définitive de l’historique SIT de cette entrée"}}
+    },
+    "error": {"invalid_retention": "La conservation doit être un entier entre 7 et 365.", "invalid_settings": "Paramètres invalides."},
+    "abort": {"admin_required": "Administrateur requis.", "history_disabled": "Activer d’abord la collecte historique.", "invalid_period": "Période invalide.", "import_running": "Un import est déjà en cours.", "import_requested": "Import ou annulation demandé. Voir les diagnostics.", "export_auth_required": "Ouvrir les options depuis une session administrateur authentifiée.", "export_done": "Dialogue d’export fermé.", "delete_not_confirmed": "Aucune donnée supprimée.", "history_deleted": "Données SIT supprimées; collecte arrêtée jusqu’au rechargement.", "delete_refused": "Suppression refusée ou incomplète; collecte arrêtée. Examiner le stockage hors ligne, sans reset automatique.", "storage_refused": "Vérification ou migration refusée; données préservées. Examiner le stockage hors ligne.", "storage_verified": "Stockage vérifié; reprise des écritures possible, sans certification thermique du corpus."}
+  },
+  "entity": {
+    "sensor": {
+      "source_health": {"name": "Santé des sources", "state": {"ok": "OK", "degraded": "Dégradée", "subscription_error": "Erreur d’observation"}},
+      "observed_mode": {"name": "Mode thermique observé"},
+      "observed_action": {"name": "Activité thermique déclarée"},
+      "room": {"name": "Température ambiante observée"},
+      "setpoint": {"name": "Consigne PAC observée"},
+      "target_low": {"name": "Consigne basse observée"},
+      "target_high": {"name": "Consigne haute observée"},
+      "internal": {"name": "Température interne PAC"},
+      "outdoor": {"name": "Température extérieure observée"},
+      "reference": {"name": "Température souhaitée par l’utilisateur"},
+      "group_power": {"name": "Puissance électrique du groupe extérieur"}
+    }
+  }
+}
