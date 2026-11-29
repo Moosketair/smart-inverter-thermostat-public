@@ -2,14 +2,16 @@
 
 import asyncio
 import json
+import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
 
 from homeassistant.util import dt as dt_util
 
+from .const import CONF_POWER, SOURCE_FIELDS
 from .ha_adapter import sample_source
 from .history import digest, historical, utc
-from .history_store import MAX_BATCH, StorageError
+from .history_store import MAX_BATCH, StorageError, failure_category
 from .import_coverage import (
     CHECKPOINT_VERSION,
     CoverageLimit,
@@ -24,6 +26,7 @@ from .observation import Availability, Freshness, Quality, SourceIdentity
 
 EPSILON = timedelta(microseconds=1)
 MAX_WINDOWS = 4096
+_LOGGER = logging.getLogger(__name__)
 
 
 class RecorderImport:
@@ -37,14 +40,23 @@ class RecorderImport:
             "state": "idle",
             "pages": 0,
             "rows_seen": 0,
+            "rows_examined": 0,
             "coverage": "state_changes_only_attribute_only_reports_not_available",
             "identity": "historical_name_unverified",
         }
 
+    @property
+    def running(self):
+        return self._running or self.pending
+
+    @property
+    def pending(self):
+        return not self._running and self.task is not None and not self.task.done()
+
     def start(self, days: int = 7):
         if type(days) is not int or not 1 <= days <= 365:
             raise ValueError("invalid_import_days")
-        if self._running or (self.task and not self.task.done()):
+        if self.running:
             raise ValueError("import_already_running")
         self.cancelled = False
         self.task = self.hass.async_create_background_task(
@@ -90,10 +102,26 @@ class RecorderImport:
         finally:
             self._running = False
 
+    def _meter_blocked(self, field):
+        if (
+            field == CONF_POWER
+            and field in self.runtime.coordinator.current_meter_conflicts()
+        ):
+            self.status["state"] = "meter_ownership_conflict"
+            return True
+        return False
+
     async def _run(self, days):
         r = self.runtime
+        self.status.pop("failure", None)
+        self.status.update(
+            requested_days=days,
+            window_ready=False,
+            resuming=False,
+            rows_examined=0,
+        )
         if r.closed or r.status["state"] != "ok":
-            self.status["state"] = "storage_unavailable"
+            self._failure("storage_unavailable", "entry_gate", None, None)
             return
         self.status.update(state="running", pages=0, rows_seen=0)
         end = dt_util.utcnow()
@@ -101,7 +129,9 @@ class RecorderImport:
         requested_begin = end - timedelta(days=days)
         begin = end - timedelta(days=min(days, r.store.retention_days))
         # Capture names once. Never reinterpret their past as a current UUID era.
-        sources = dict(r.coordinator.sources)
+        sources = {k: v for k, v in r.coordinator.sources.items() if k in SOURCE_FIELDS}
+        ages = dict(r.coordinator.max_ages)
+        stage, field = "run_checkpoint", None
         try:
             # A completed request is re-read on the next explicit request:
             # Recorder can expose old rows late. This is bounded revalidation,
@@ -111,12 +141,13 @@ class RecorderImport:
                 saved_run = await r.read_metadata("import_run")
                 run = json.loads(saved_run) if saved_run else None
                 signature = digest(sources)
-                if (
+                resuming = bool(
                     run
                     and not run["complete"]
                     and run["days"] == days
                     and run["sources"] == signature
-                ):
+                )
+                if resuming:
                     begin = datetime.fromisoformat(run["start"])
                     end = datetime.fromisoformat(run["end"])
                     if "checkpoint_version" not in run:
@@ -137,6 +168,11 @@ class RecorderImport:
                     }
                     await r.transaction([], ("import_run", json.dumps(run)))
             self.status.update(
+                window_ready=True,
+                resuming=resuming,
+                requested_bounds_known=(
+                    "requested_start" in run and "requested_end" in run
+                ),
                 requested_start=run.get("requested_start", run["start"]),
                 requested_end=run.get("requested_end", run["end"]),
                 latest_request_start=utc(requested_begin),
@@ -171,11 +207,14 @@ class RecorderImport:
                     "resumed_fixed_window_recent_tail_not_scanned"
                 )
             for field, entity_id in sources.items():
+                if self._meter_blocked(field):
+                    return
                 if "." not in entity_id:
                     self.status["state"] = "source_unresolved"
                     self.status["reasons"].append("source_name_unavailable")
                     return
                 key = "import:" + field
+                stage = "source_checkpoint"
                 async with r.lock:
                     r.require_writable()
                     saved = await r.read_metadata(key)
@@ -210,7 +249,10 @@ class RecorderImport:
                 if revalidate:
                     self.status["reasons"].append("revalidate_retained_suffix")
                 scan_start = run["start"]
+                previous_end = None
+                previous_absences = {}
                 while True:
+                    stage = "source_checkpoint"
                     # One explicit clock reference for this page's admissible
                     # bounds. A tiny expired prefix cannot cancel the suffix.
                     cutoff = utc(
@@ -247,11 +289,15 @@ class RecorderImport:
                             return
                         # Reserve representability before interrogating a page.
                         mark_interval(marker, utc(cursor), utc(until), "queried")
+                        stage = "recorder_query"
+                        if self._meter_blocked(field):
+                            return
                         states = await self.query(entity_id, cursor, until)
                         if states is None:
                             self.status["reasons"].append(self.status["state"])
                             return
                         self.status["pages"] += 1
+                        self.status["rows_examined"] += len(states)
                         if len(states) <= MAX_BATCH:
                             break
                         if until - cursor <= EPSILON:
@@ -259,7 +305,11 @@ class RecorderImport:
                             self.status["reasons"].append("dense_timestamp")
                             return
                         until = cursor + (until - cursor) / 2
+                    # Do not forget a conflict seen on return if it clears
+                    # while the query evidence is being persisted.
+                    blocked_on_return = self._meter_blocked(field)
                     records = []
+                    stage = "queried_checkpoint"
                     queried_marker = mark_interval(
                         marker, utc(cursor), utc(until), "queried"
                     )
@@ -270,7 +320,15 @@ class RecorderImport:
                     if self.cancelled or r.closed:
                         self.status["state"] = "cancelled"
                         return
+                    # Keep the durable query evidence even when its attribution
+                    # cannot be accepted, regardless of how many rows returned.
+                    if blocked_on_return or self._meter_blocked(field):
+                        return
                     timestamp_occurrences = {}
+                    redundant = set()
+                    if cursor != previous_end:
+                        previous_absences.clear()
+                    stage = "normalize_page"
                     for state in states:
                         if not cursor <= state.last_updated < until:
                             continue
@@ -289,7 +347,7 @@ class RecorderImport:
                             field,
                             SourceIdentity.NOT_CHECKED,
                             dt_util.utcnow(),
-                            r.coordinator.max_age,
+                            ages[field],
                             state.last_reported,
                         )
                         for role, sample in samples.items():
@@ -314,6 +372,32 @@ class RecorderImport:
                             ordinal_key = (role, state.last_updated)
                             ordinal = timestamp_occurrences.get(ordinal_key, 0)
                             timestamp_occurrences[ordinal_key] = ordinal + 1
+                            # Recorder supplies a climate State for every returned
+                            # change. Its timestamp is not a report of a missing
+                            # attribute. Start fresh after any skipped interval.
+                            repeated_absence = False
+                            if sample.attribute_status:
+                                evidence = (
+                                    sample.attribute_status,
+                                    sample.quality,
+                                    sample.availability,
+                                    sample.unit,
+                                    sample.restored,
+                                    sample.assumed_state,
+                                    sample.metadata_valid,
+                                    sample.numeric_valid,
+                                    sample.freshness,
+                                    known_report,
+                                )
+                                prior = previous_absences.get(role)
+                                previous_absences[role] = (state.last_updated, evidence)
+                                repeated_absence = (
+                                    prior
+                                    and prior[0] < state.last_updated
+                                    and prior[1] == evidence
+                                )
+                            else:
+                                previous_absences.pop(role, None)
                             record = historical(
                                 sample,
                                 source=digest(["recorder_name", entity_id]),
@@ -340,7 +424,10 @@ class RecorderImport:
                             )
                             # A climate state produces up to six observations.
                             records.append(record)
+                            if repeated_absence:
+                                redundant.add(record.observation_id)
                     for offset in range(0, len(records), MAX_BATCH):
+                        stage = "write_batch"
                         if self.cancelled or r.closed:
                             self.status["state"] = "cancelled"
                             return
@@ -348,14 +435,23 @@ class RecorderImport:
                             if r.closed:
                                 self.status["state"] = "cancelled"
                                 return
+                            if self._meter_blocked(field):
+                                return
+                            batch = records[offset : offset + MAX_BATCH]
+                            repeats = redundant.intersection(
+                                row.observation_id for row in batch
+                            )
                             stats = await r.transaction(
-                                records[offset : offset + MAX_BATCH],
+                                batch,
+                                **({"redundant_absences": repeats} if repeats else {}),
                             )
                             r.status.update(stats)
                             r.status["last_write"] = utc(dt_util.utcnow())
                         await asyncio.sleep(0)
                     # Checkpoint only after all page chunks commit. Replaying a
                     # partially committed page is safe through deterministic IDs.
+                    stage = "commit_checkpoint"
+                    previous_end = until
                     committed_marker = mark_interval(
                         marker, utc(cursor), utc(until), "committed"
                     )
@@ -365,6 +461,10 @@ class RecorderImport:
                     async with r.lock:
                         if r.closed:
                             self.status["state"] = "cancelled"
+                            return
+                        # Waiting for the lock or writing a batch may have
+                        # changed ownership. Recheck at checkpoint submission.
+                        if self._meter_blocked(field):
                             return
                         await r.transaction([], (key, json.dumps(committed_marker)))
                     marker = committed_marker
@@ -381,6 +481,7 @@ class RecorderImport:
                 complete = True
                 cutoff = utc(dt_util.utcnow() - timedelta(days=r.store.retention_days))
                 for field, entity_id in sources.items():
+                    stage = "verify_checkpoint"
                     saved = await r.read_metadata("import:" + field)
                     marker = json.loads(saved) if saved else {}
                     if (
@@ -395,6 +496,7 @@ class RecorderImport:
                     self._coverage_status(field, marker, cutoff)
                     complete &= marker["cursor"] == run["end"]
                 run["complete"] = complete
+                stage, field = "finish_run", None
                 await r.transaction([], ("import_run", json.dumps(run)))
             self.status["state"] = (
                 "completed_partial"
@@ -408,18 +510,38 @@ class RecorderImport:
         except CoverageLimit:
             self.status["state"] = "paused_coverage_limit"
             self.status["reasons"].append("coverage_interval_limit")
-        except (StorageError, OSError, ValueError, KeyError):
-            self.status["state"] = (
-                "cancelled"
-                if r.closed
+        except Exception as error:
+            if r.closed:
+                self.status["state"] = "cancelled"
+                return
+            state = (
+                "recorder_error"
+                if stage == "recorder_query"
                 else "storage_unavailable"
                 if r.status["state"] != "ok"
                 else "error"
             )
-            self.status.setdefault("reasons", []).append(self.status["state"])
-        except Exception:
-            # No raw backend exception/path in logs or diagnostic downloads.
-            self.status["state"] = "recorder_error"
+            self._failure(state, stage, field, error)
+
+    def _failure(self, state, stage, field, error):
+        storage = self.runtime.status
+        if error is None or (
+            isinstance(error, StorageError) and str(error) == "storage_unavailable"
+        ):
+            category = storage.get("failure_category", "storage_gate_closed")
+        else:
+            category = failure_category(error)
+        failure = {
+            "stage": stage,
+            "source_field": field if field in SOURCE_FIELDS else None,
+            "storage_state": storage["state"],
+            "category": category,
+        }
+        self.status.update(state=state, failure=failure)
+        reasons = self.status.setdefault("reasons", [])
+        if state not in reasons:
+            reasons.append(state)
+        _LOGGER.warning("Recorder import stopped: %s", failure)
 
     def _coverage_status(self, field, marker, cutoff):
         """Publish exact partitions; prefix views never imply suffix coverage."""

@@ -13,8 +13,10 @@ from homeassistant.core import callback, valid_entity_id
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
+from .airflow import AIRFLOW_ROLES, QUEUE_PER_ROLE
+from .heaters import HEATER_FIELDS, HEATER_QUEUE_LIMIT
 from .history import MAX_EXPORT_ROWS, digest, export_records, historical, utc
-from .history_store import MAX_BATCH, HistoryStore, StorageError
+from .history_store import MAX_BATCH, HistoryStore, StorageError, failure_category
 from .observation import Sample, SourceIdentity
 
 QUEUE_LIMIT = 2048
@@ -41,9 +43,16 @@ class HistoryRuntime:
             ),
             retention_days=days,
             owner=filename,
-            max_age=coordinator.max_age,
         )
         self.queue = deque()
+        self._heater_queued = 0
+        self._heater_counts = {}
+        self._airflow_counts: dict[str, int] = {}
+        self._heater_keys = {
+            field: (digest(binding.heater_id), HEATER_FIELDS[field])
+            for field, binding in coordinator.heaters.items()
+        }
+        self._validities: dict[str, float] = {}
         self.lock = asyncio.Lock()
         self.previous: dict[str, Sample] = {}
         self.latest: dict[str, datetime] = {}
@@ -91,7 +100,7 @@ class HistoryRuntime:
             async with self.lock:
                 await self._open()
         except (StorageError, OSError, ValueError, TypeError, KeyError) as error:
-            self.status["state"] = "open_error"
+            self._storage_failure("open_error", error)
             if isinstance(error, StorageError):
                 self.status["error"] = str(error)
         self._timer = async_track_time_interval(
@@ -128,10 +137,12 @@ class HistoryRuntime:
             if previous:
                 self.status["queue_drops"] += previous["queue_drops"]
                 self.status["previous_last_flush"] = previous["last_flush"]
-                from .ha_adapter import ROLE_FIELDS
-
-                for role, field in ROLE_FIELDS.items():
-                    if field in self.coordinator.sources:
+                for role, field in self.coordinator.role_fields.items():
+                    if field in self.coordinator.sources and (
+                        role not in AIRFLOW_ROLES
+                        or role in self.status.get("raw_by_role", ())
+                        or role in self.status.get("airflow_transitions_by_role", ())
+                    ):
                         self._gap(
                             role,
                             datetime.fromisoformat(
@@ -178,14 +189,38 @@ class HistoryRuntime:
         entity_ids=None,
         event_at=None,
         occurrence_id=None,
+        policy_fields=None,
+        producer_verified=False,
+        unchanged_report=False,
     ) -> None:
         """Synchronous bounded enqueue, including event payloads before snapshots."""
         if self.closed:
             return
         c = self.coordinator
         for role, sample in samples.items():
+            airflow = role in AIRFLOW_ROLES
+            if airflow and role not in c.airflow_seen:
+                continue
             source_key = c.field_for_role(role)
+            policy_changed = policy_fields is not None and source_key in policy_fields
+            policy_since = c.policy_since.get(source_key)
             prior = self.previous.get(role)
+            heater = c.heaters.get(role)
+            if (
+                airflow
+                and prior is not None
+                and not policy_changed
+                and (origin == "snapshot" or unchanged_report)
+                # Duplicate value/qualification, not a new setting. For a
+                # snapshot, compare before downgrading its report evidence.
+                and replace(prior, reported_at=sample.reported_at) == sample
+            ):
+                continue
+            current_producer = (
+                (heater or airflow)
+                and origin == "snapshot"
+                and sample.source_identity == SourceIdentity.REGISTRY_VERIFIED
+            )
             if (
                 origin == "snapshot"
                 and sample.source_identity == SourceIdentity.REGISTRY_VERIFIED
@@ -198,25 +233,23 @@ class HistoryRuntime:
                 # A current UUID association cannot certify an older report,
                 # even when that report is first seen in a startup snapshot.
                 sample = replace(sample, source_identity=SourceIdentity.NOT_CHECKED)
-            if prior == sample and origin == "snapshot":
+            if prior == sample and origin == "snapshot" and not policy_changed:
                 continue
             reference = c._source_references[source_key]
             scoped_source = (
                 ["uuid", reference]
                 if not valid_entity_id(reference)
-                and sample.source_identity != SourceIdentity.NOT_CHECKED
+                and (
+                    sample.source_identity != SourceIdentity.NOT_CHECKED
+                    or producer_verified
+                    or current_producer
+                )
                 else ["unverified", self.session, reference]
             )
+            if heater:
+                scoped_source = [heater.heater_id, scoped_source]
             entity_id = (entity_ids or c.sources).get(source_key, "")
-            changes = sample.changes_from(prior) if prior else frozenset(("report",))
-            kind = (
-                "report"
-                if (origin == "direct" or changes & {"value", "report"})
-                and sample.reported_at
-                else "quality"
-            )
-            if origin == "snapshot" and prior is None:
-                kind = "quality"
+            kind = "report" if origin == "direct" and sample.reported_at else "quality"
             effective = min(
                 event_at
                 or (
@@ -231,9 +264,12 @@ class HistoryRuntime:
                 sample,
                 source=digest(scoped_source),
                 entity_key=digest(entity_id),
-                role="desired_temperature" if role == "reference" else role,
+                role=HEATER_FIELDS.get(
+                    role, "desired_temperature" if role == "reference" else role
+                ),
                 zone=digest(c.topology.zone.id),
-                group=digest(c.topology.group.id),
+                group=None if heater else digest(c.topology.group.id),
+                heater_id=digest(heater.heater_id) if heater else None,
                 origin=origin,
                 kind=kind,
                 late=late,
@@ -253,6 +289,7 @@ class HistoryRuntime:
                         if not valid_entity_id(reference)
                         else [reference, self.session],
                         role,
+                        *([heater.heater_id] if heater else []),
                         sample.reported_at.isoformat() if sample.reported_at else None,
                         sample.value,
                         sample.unit,
@@ -262,6 +299,8 @@ class HistoryRuntime:
                         sample.assumed_state,
                         sample.numeric_valid,
                         sample.metadata_valid,
+                        *([sample.attribute_status] if sample.attribute_status else []),
+                        *([sample.setting_support] if airflow else []),
                         "cached_or_verified"
                         if sample.source_identity
                         in (
@@ -269,12 +308,34 @@ class HistoryRuntime:
                             SourceIdentity.REGISTRY_VERIFIED,
                         )
                         else sample.source_identity.value,
+                        *([utc(policy_since), policy_changed] if policy_since else []),
                     ]
                 ),
                 acquisition_order=self.next_order(),
             )
-            if len(self.queue) >= QUEUE_LIMIT:
+            if origin == "snapshot":
+                record = replace(record, reference_eligible=False)
+            if (
+                self._heater_queued
+                >= HEATER_QUEUE_LIMIT
+                - sum(
+                    max(0, 4 - self._heater_counts.get(other, 0))
+                    for field, other in self._heater_keys.items()
+                    if field != role
+                )
+                if heater
+                else self._airflow_counts.get(role, 0) >= QUEUE_PER_ROLE
+                if airflow
+                else len(self.queue)
+                - self._heater_queued
+                - sum(self._airflow_counts.values())
+                >= QUEUE_LIMIT
+            ):
                 self.status["queue_drops"] += 1
+                if airflow:
+                    self.status["airflow_queue_drops_session"] = (
+                        self.status.get("airflow_queue_drops_session", 0) + 1
+                    )
                 self._gap(
                     role,
                     effective,
@@ -285,6 +346,19 @@ class HistoryRuntime:
                 )
                 continue  # Never silently pretend an overflow was persisted.
             self.queue.append(record)
+            self._heater_queued += int(heater is not None)
+            if airflow:
+                self._airflow_counts[role] = self._airflow_counts.get(role, 0) + 1
+            if heater:
+                key = (record.heater_id, record.role)
+                self._heater_counts[key] = self._heater_counts.get(key, 0) + 1
+            if origin == "direct" and kind == "report":
+                self._validities[record.observation_id] = (
+                    c.max_ages[source_key]
+                    if policy_since is None
+                    or (event_at is not None and event_at > policy_since)
+                    else 0
+                )
             if not late:
                 self.previous[role] = sample
                 self.latest[role] = effective
@@ -303,12 +377,18 @@ class HistoryRuntime:
         c = self.coordinator
         field = c.field_for_role(role)
         reference = c._source_references[field]
-        source = source or digest(
+        scoped_source = (
             ["uuid", reference]
             if not valid_entity_id(reference)
             else ["unverified", self.session, reference]
         )
-        role = "desired_temperature" if role == "reference" else role
+        heater = c.heaters.get(role)
+        source = source or digest(
+            [heater.heater_id, scoped_source] if heater else scoped_source
+        )
+        role = HEATER_FIELDS.get(
+            role, "desired_temperature" if role == "reference" else role
+        )
         key = (source, role, reason)
         start, end = sorted((utc(start), utc(end)))
         prior = self.pending_gaps.get(key)
@@ -321,22 +401,42 @@ class HistoryRuntime:
             count + (prior[5] if prior else 0),
         )
 
+    def _storage_failure(self, state, error):
+        self.status.update(state=state, failure_category=failure_category(error))
+
     def require_writable(self):
         """Call only under the common lock, immediately before a transaction."""
         if self.status["state"] != "ok":
             raise StorageError("storage_unavailable")
 
-    async def transaction(self, rows, checkpoint=None, gaps=(), *, draining=False):
+    async def transaction(
+        self, rows, checkpoint=None, gaps=(), *, draining=False, redundant_absences=None
+    ):
         """Caller holds lock; all producers share the same failure gate."""
         self.require_writable()
         if self.closed and not draining:
             raise StorageError("storage_unavailable")
         try:
-            stats = await self._job(
-                self.store.append, rows, dt_util.utcnow(), checkpoint, gaps
-            )
-        except (StorageError, OSError):
-            self.status["state"] = "write_error"
+            args = (rows, dt_util.utcnow(), checkpoint, gaps)
+            if any(record.origin == "direct" for record in rows):
+                # Freeze the acquisition policy even when flush retries or settings change.
+                args += (
+                    {
+                        record.observation_id: self._validities.get(
+                            record.observation_id, 0
+                        )
+                        for record in rows
+                    },
+                )
+            if redundant_absences:
+                args += (
+                    (redundant_absences,)
+                    if len(args) == 5
+                    else (None, redundant_absences)
+                )
+            stats = await self._job(self.store.append, *args)
+        except (StorageError, OSError) as error:
+            self._storage_failure("write_error", error)
             raise
         self.status.update(stats)
         return stats
@@ -346,8 +446,8 @@ class HistoryRuntime:
         self.require_writable()
         try:
             return await self._job(self.store.metadata, key)
-        except (StorageError, OSError):
-            self.status["state"] = "read_error"
+        except (StorageError, OSError) as error:
+            self._storage_failure("read_error", error)
             raise
 
     async def statistics(self):
@@ -357,8 +457,8 @@ class HistoryRuntime:
                 try:
                     self.status.update(await self._job(self.store.status))
                     self.status["detailed_statistics_at"] = utc(dt_util.utcnow())
-                except (StorageError, OSError):
-                    self.status["state"] = "read_error"
+                except (StorageError, OSError) as error:
+                    self._storage_failure("read_error", error)
             return dict(self.status)
 
     async def recover(self, *, migrate_legacy=False):
@@ -369,8 +469,9 @@ class HistoryRuntime:
                     await self._job(lambda: self.store.migrate_legacy(confirmed=True))
                 await self._open()
                 self.status.pop("error", None)
-            except (StorageError, OSError, ValueError, TypeError, KeyError):
-                self.status["state"] = "open_error"
+                self.status.pop("failure_category", None)
+            except (StorageError, OSError, ValueError, TypeError, KeyError) as error:
+                self._storage_failure("open_error", error)
                 raise
 
     def _checkpoint(self, clean):
@@ -398,7 +499,9 @@ class HistoryRuntime:
                 try:
                     self.status.update(await self._job(self.store.initialize))
                     self.status["state"] = "ok"
-                except (StorageError, OSError):
+                    self.status.pop("failure_category", None)
+                except (StorageError, OSError) as error:
+                    self.status["failure_category"] = failure_category(error)
                     return
             # Bounded periodic maintenance, including when no reports arrive.
             maintenance = (
@@ -423,7 +526,13 @@ class HistoryRuntime:
                     self.status["state"] = "write_error"
                     return  # Keep the failed batch for retry, bounded by QUEUE_LIMIT.
                 for _ in batch:
-                    self.queue.popleft()
+                    record = self.queue.popleft()
+                    self._heater_queued -= int(record.heater_id is not None)
+                    if record.heater_id:
+                        self._heater_counts[(record.heater_id, record.role)] -= 1
+                    if record.role in AIRFLOW_ROLES:
+                        self._airflow_counts[record.role] -= 1
+                    self._validities.pop(record.observation_id, None)
                 remaining -= len(batch)
                 self._inflight_gaps = []
                 maintenance = False
@@ -471,9 +580,9 @@ class HistoryRuntime:
                         discontinuities=gaps,
                     )
                 )
-        except StorageError:
+        except StorageError as error:
             if self.status["state"] == "ok":
-                self.status["state"] = "read_error"
+                self._storage_failure("read_error", error)
             raise
         finally:
             self.exporting = False
@@ -482,8 +591,10 @@ class HistoryRuntime:
         self.closed = True
         self.export_session = None
         self.coordinator._history_events.clear()
+        self.coordinator._heater_events.clear()
         self.coordinator._history_event_sizes.clear()
         self.coordinator._history_cache_bytes = 0
+        self.status["event_cache_accounted_bytes"] = 0
         if self._timer:
             self._timer()
             self._timer = None
@@ -530,6 +641,10 @@ class HistoryRuntime:
         async with self.lock:
             await self._job(self.store.delete_owned)
             self.queue.clear()
+            self._heater_queued = 0
+            self._heater_counts.clear()
+            self._airflow_counts.clear()
+            self._validities.clear()
             self.previous.clear()
             self.latest.clear()
             self.pending_gaps.clear()
@@ -610,9 +725,9 @@ class HistoryRuntime:
                 return payload, following, session.format
         except ExportContinuityError:
             raise
-        except StorageError:
+        except StorageError as error:
             if self.status["state"] == "ok":
-                self.status["state"] = "read_error"
+                self._storage_failure("read_error", error)
             raise
         finally:
             self.exporting = False

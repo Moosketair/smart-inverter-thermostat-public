@@ -1,16 +1,18 @@
 """Read and validate selected HA states; no device API or service access."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
 from homeassistant.components.climate import ClimateEntityFeature
+from homeassistant.const import EntityStateAttribute
 from homeassistant.core import HomeAssistant, State, valid_entity_id
 from homeassistant.helpers import entity_registry as er
 
+from .airflow import AIRFLOW_ROLES, MODE_OPTIONS, mode_options, valid_mode
 from .const import (
     CONF_CLIMATE,
-    CONF_MAX_AGE,
     CONF_OUTDOOR,
     CONF_POWER,
     CONF_REFERENCE,
@@ -18,7 +20,8 @@ from .const import (
     DOMAIN,
     SOURCE_FIELDS,
 )
-from .observation import Sample, SourceIdentity, finite_number, make_sample, normalize
+from .heaters import HEATER_DOMAINS, HEATER_FIELDS, HEATER_TEXT
+from .observation import Sample, SourceIdentity, make_sample, normalize
 
 HVAC_MODES = frozenset(("off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"))
 HVAC_ACTIONS = frozenset(
@@ -38,6 +41,108 @@ ROLE_FIELDS = {
     "reference": CONF_REFERENCE,
 }
 
+ROLE_ATTRIBUTES = {
+    "hvac_action": "hvac_action",
+    "setpoint": "temperature",
+    "target_low": "target_temp_low",
+    "target_high": "target_temp_high",
+    "internal": "current_temperature",
+}
+
+_SETTING_FEATURES = {
+    "fan_modes": ClimateEntityFeature.FAN_MODE,
+    "swing_modes": ClimateEntityFeature.SWING_MODE,
+    "swing_horizontal_modes": ClimateEntityFeature.SWING_HORIZONTAL_MODE,
+}
+
+
+def role_value(state: State, role: str) -> object:
+    """Read only the payload relevant to this role, not heartbeat attributes."""
+    attribute = role if role in AIRFLOW_ROLES else ROLE_ATTRIBUTES.get(role)
+    if HEATER_FIELDS.get(role) == "heater_activity" and state.entity_id.startswith(
+        "climate."
+    ):
+        attribute = "hvac_action"
+    if role == "reference" and state.entity_id.startswith("climate."):
+        attribute = "temperature"
+    return state.attributes.get(attribute) if attribute else state.state
+
+
+def is_restored(state: State) -> bool:
+    return state.attributes.get(EntityStateAttribute.RESTORED) is True
+
+
+def measurement_unit(state: State) -> str | None:
+    unit = state.attributes.get(
+        "temperature_unit"
+        if state.entity_id.startswith("climate.")
+        else "unit_of_measurement"
+    )
+    return unit if unit in ("°C", "°F", "K", "W", "kW") else None
+
+
+def _airflow_samples(state, identity, now, max_age):
+    """Separately qualify each selection and the corresponding capability."""
+    if state is not None and not state.entity_id.startswith("climate."):
+        state = None
+    available = state is not None and state.state not in ("unknown", "unavailable")
+    restored = state is not None and is_restored(state)
+    attributes = state.attributes if available and not restored else {}
+    mask = attributes.get("supported_features")
+    valid_mask = isinstance(mask, int) and not isinstance(mask, bool) and mask >= 0
+    for role in AIRFLOW_ROLES:
+        feature = _SETTING_FEATURES.get(role)
+        raw = attributes.get(role)
+        value = mode_options(raw) if feature else raw if valid_mode(raw) else None
+        support = None
+        if feature and available:
+            support = (
+                ("supported" if mask & feature else "unsupported")
+                if valid_mask
+                else ("unknown" if mask is None else "invalid")
+            )
+        sample = make_sample(
+            # The shared state normalizer supplies freshness and quality. Only
+            # the separately validated immutable list may replace its text.
+            "declared" if isinstance(value, tuple) else value,
+            kind="state",
+            unit=None,
+            reported_at=None,
+            now=now,
+            max_age=max_age,
+            state=state.state if state else None,
+            metadata_valid=raw is None or value is not None,
+            assumed_state=attributes.get("assumed_state"),
+            source_identity=identity,
+            restored=restored,
+        )
+        yield (
+            role,
+            replace(
+                sample,
+                value=value if sample.value is not None else None,
+                setting_support=support,
+                attribute_status=(
+                    "attribute_null" if role in attributes else "attribute_absent"
+                )
+                if available and not restored and raw is None
+                else None,
+            ),
+        )
+
+
+def discovered_airflow(samples):
+    """Once discovered, both roles of an axis matter, even if one is missing."""
+    for mode, options in MODE_OPTIONS.items():
+        setting, capability = samples[mode], samples[options]
+        if not setting.restored and (
+            setting.value is not None
+            or bool(capability.value)
+            or capability.setting_support == "supported"
+        ):
+            yield mode
+            yield options
+
 
 def sample_source(
     state: State | None,
@@ -46,12 +151,15 @@ def sample_source(
     now: datetime,
     max_age: float,
     report: datetime | None = None,
+    *,
+    airflow: bool = False,
 ) -> dict[str, Sample]:
     """Normalize cached/event/Recorder states through the same quality gate."""
     result = {}
     # Recorder LazyState deliberately does not initialize State.domain.
     domain = state.entity_id.partition(".")[0] if state else None
-    for role, key in ROLE_FIELDS.items():
+    supplementary = HEATER_FIELDS.get(field)
+    for role, key in ((field, field),) if supplementary else ROLE_FIELDS.items():
         if key != field:
             continue
         kind = {
@@ -60,33 +168,60 @@ def sample_source(
             "target_high": "setpoint",
             "group_power": "power",
         }.get(role, role)
-        attribute = {
-            "hvac_action": "hvac_action",
-            "setpoint": "temperature",
-            "target_low": "target_temp_low",
-            "target_high": "target_temp_high",
-            "internal": "current_temperature",
-        }.get(role)
-        if role == "reference" and domain == "climate":
-            attribute = "temperature"
+        if supplementary:
+            kind = (
+                "state"
+                if supplementary in HEATER_TEXT
+                else "heater_power"
+                if supplementary == "heater_power"
+                else supplementary
+            )
         value = None
         unit = None
         valid = True
         if state is not None:
-            value = state.attributes.get(attribute) if attribute else state.state
-            unit = state.attributes.get(
-                "temperature_unit" if domain == "climate" else "unit_of_measurement"
-            )
+            value = role_value(state, role)
+            unit = measurement_unit(state)
+            if supplementary and domain not in HEATER_DOMAINS[supplementary]:
+                valid = False
+            if supplementary == "heater_state" and domain == "binary_sensor":
+                valid = state.attributes.get("device_class") in (
+                    None,
+                    "heat",
+                    "running",
+                    "power",
+                )
             if domain == "sensor" and state.attributes.get("device_class") != (
-                "power" if kind == "power" else "temperature"
+                "enum"
+                if supplementary in HEATER_TEXT
+                else "power"
+                if kind in ("power", "heater_power")
+                else "temperature"
             ):
                 valid = False
+            if domain in ("select", "input_select") and supplementary == "heater_mode":
+                options = state.attributes.get("options")
+                valid = (
+                    isinstance(options, (tuple, list))
+                    and 1 <= len(options) <= len(HVAC_MODES)
+                    and value in options
+                    and all(
+                        isinstance(item, str) and item in HVAC_MODES for item in options
+                    )
+                )
             if (
                 kind == "state"
                 and value is not None
                 and (
                     not isinstance(value, str)
-                    or value not in (HVAC_ACTIONS if attribute else HVAC_MODES)
+                    or value
+                    not in (
+                        ("on", "off")
+                        if supplementary == "heater_state"
+                        else HVAC_ACTIONS
+                        if role == "hvac_action" or supplementary == "heater_activity"
+                        else HVAC_MODES
+                    )
                 )
             ):
                 valid = False
@@ -95,14 +230,42 @@ def sample_source(
             value,
             kind=kind,
             unit=unit,
-            reported_at=report or (state.last_reported if state else None),
+            reported_at=report,
             now=now,
             max_age=max_age,
             state=state.state if state else None,
             metadata_valid=valid,
             assumed_state=state.attributes.get("assumed_state") if state else None,
             source_identity=identity,
+            restored=state is not None and is_restored(state),
+            supplementary=bool(supplementary),
         )
+        if (
+            role in ("target_low", "target_high", "hvac_action")
+            and state is not None
+            and state.state not in ("unknown", "unavailable", "")
+            and state.attributes.get(ROLE_ATTRIBUTES[role]) is None
+        ):
+            mask = state.attributes.get("supported_features")
+            unsupported = (
+                role != "hvac_action"
+                and isinstance(mask, int)
+                and not isinstance(mask, bool)
+                and mask >= 0
+                and not mask & ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
+            )
+            result[role] = replace(
+                result[role],
+                attribute_status=(
+                    "unsupported"
+                    if unsupported
+                    else "attribute_null"
+                    if ROLE_ATTRIBUTES[role] in state.attributes
+                    else "attribute_absent"
+                ),
+            )
+    if airflow and field == CONF_CLIMATE:
+        result.update(_airflow_samples(state, identity, now, max_age))
     return result
 
 
@@ -111,7 +274,7 @@ def resolve_sources(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, s
     registry = er.async_get(hass)
     return {
         key: er.async_resolve_entity_id(registry, data[key]) or data[key]
-        for key in SOURCE_FIELDS
+        for key in (*SOURCE_FIELDS, *(k for k in data if k in HEATER_FIELDS))
         if data.get(key)
     }
 
@@ -208,10 +371,6 @@ def validate_sources(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, 
     """Validate existence, domain, units and present values without I/O."""
     sources = resolve_sources(hass, data)
     errors: dict[str, str] = {}
-    if CONF_MAX_AGE in data:
-        max_age = finite_number(data[CONF_MAX_AGE])
-        if max_age is None or not 60 <= max_age <= 86400:
-            errors[CONF_MAX_AGE] = "invalid_age"
     seen: set[str] = set()
     registry = er.async_get(hass)
     for key, entity_id in sources.items():

@@ -3,6 +3,7 @@
 from datetime import datetime
 
 from .const import SOURCE_FIELDS
+from .heaters import HEATER_FIELDS
 from .history import digest, utc
 
 GUARD_STATES = {"ready", "legacy_unknown", "interrupted_unknown"}
@@ -17,7 +18,7 @@ def validate_guard(marker):
         or marker["version"] != 1
         or marker["state"] not in GUARD_STATES
         or not isinstance(marker["watermarks"], dict)
-        or set(marker["watermarks"]) - {*SOURCE_FIELDS, "unscoped"}
+        or set(marker["watermarks"]) - {*SOURCE_FIELDS, *HEATER_FIELDS, "unscoped"}
         or not isinstance(marker["scope"], str)
         or len(marker["scope"]) != 64
         or set(marker["scope"]) - set("0123456789abcdef")
@@ -29,7 +30,7 @@ def validate_guard(marker):
 
 
 class DeliveryGuard:
-    """Five role horizons plus one fallback, independent of row retention."""
+    """Bounded field horizons plus one fallback, independent of row retention."""
 
     def __init__(self, scope=None):
         self.state = "restoring"
@@ -70,12 +71,12 @@ class DeliveryGuard:
         self.retire()
 
     def allows(self, field, stamp):
-        return (
-            self.state == "ready"
-            and (field not in self.excluded or stamp > self.excluded[field])
-            and (
-                "unscoped" not in self.watermarks or stamp > self.watermarks["unscoped"]
-            )
+        return self.state == "ready" and not self.excludes(field, stamp)
+
+    def excludes(self, field, stamp):
+        """Known horizons can also disqualify a view without granting it proof."""
+        return (field in self.excluded and stamp <= self.excluded[field]) or (
+            "unscoped" in self.watermarks and stamp <= self.watermarks["unscoped"]
         )
 
     def checkpoint(self):

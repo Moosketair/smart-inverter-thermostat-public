@@ -24,6 +24,11 @@
 !/custom_components/smart_inverter_thermostat/history_runtime.py
 !/custom_components/smart_inverter_thermostat/history_store.py
 !/custom_components/smart_inverter_thermostat/import_coverage.py
+!/custom_components/smart_inverter_thermostat/airflow.py
+!/custom_components/smart_inverter_thermostat/heater_bridge.py
+!/custom_components/smart_inverter_thermostat/heaters.py
+!/custom_components/smart_inverter_thermostat/meter_ownership.py
+!/custom_components/smart_inverter_thermostat/options_summary.py
 !/custom_components/smart_inverter_thermostat/manifest.json
 !/custom_components/smart_inverter_thermostat/models.py
 !/custom_components/smart_inverter_thermostat/observation.py
@@ -33,6 +38,10 @@
 /custom_components/smart_inverter_thermostat/translations/*
 !/custom_components/smart_inverter_thermostat/translations/en.json
 !/custom_components/smart_inverter_thermostat/translations/fr.json
+!/custom_components/smart_inverter_thermostat/brand/
+/custom_components/smart_inverter_thermostat/brand/*
+!/custom_components/smart_inverter_thermostat/brand/icon.png
+!/custom_components/smart_inverter_thermostat/brand/icon@2x.png
 
 # Never stage local Home Assistant data, credentials, logs or caches.
 .env

@@ -33,7 +33,7 @@ class ThermalZone:
 
 @dataclass(frozen=True, slots=True)
 class ThermalSource:
-    """Future read-only supplementary heating source, without inference."""
+    """Read-only supplementary heating source, without inference."""
 
     id: str
     zone_ids: tuple[str, ...]

@@ -8,10 +8,12 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, EVENT_STATE_REPORTED
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import (
     async_track_entity_registry_updated_event,
+    async_track_point_in_utc_time,
     async_track_state_change_event,
     async_track_state_report_event,
     async_track_time_interval,
@@ -19,28 +21,35 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
+from .airflow import AIRFLOW_ROLES, OPTION_ROLES
 from .const import (
     CONF_CLIMATE,
-    CONF_MAX_AGE,
     CONF_POWER,
     CONF_ROOM,
-    DEFAULT_MAX_AGE,
+    CONF_SOURCE_MAX_AGES,
     DOMAIN,
 )
 from .delivery_guard import DeliveryGuard
 from .ha_adapter import (
     ROLE_FIELDS,
     capabilities,
+    discovered_airflow,
+    is_restored,
+    measurement_unit,
     resolve_sources,
+    role_value,
     sample_source,
     source_identity,
     stable_sources,
 )
-from .models import OutdoorGroup, Split, ThermalZone, Topology
-from .observation import Sample, SourceIdentity, effective_max_age
+from .heaters import CONF_HEATERS, HEATER_FIELDS, heater_bindings
+from .meter_ownership import meter_conflicts
+from .models import OutdoorGroup, Split, ThermalSource, ThermalZone, Topology
+from .observation import Sample, SourceIdentity, source_max_ages
 
 _LOGGER = logging.getLogger(__name__)
 HISTORY_EVENT_LIMIT = 2048
+HEATER_EVENT_LIMIT = 128
 
 type SITConfigEntry = ConfigEntry[ObservationCoordinator]
 
@@ -54,26 +63,63 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         self.entry = entry
         # Pin UUIDs already available for legacy name-based configurations too.
         # These references never change during this runtime, unlike entity_ids.
-        self._source_references = stable_sources(hass, entry.data)
+        self.heaters = heater_bindings(entry.options)
+        self.role_fields = {
+            **ROLE_FIELDS,
+            **dict.fromkeys(AIRFLOW_ROLES, CONF_CLIMATE),
+            **{key: key for key in self.heaters},
+        }
+        self.airflow_seen: set[str] = set()
+        self._airflow_floor: datetime | None = None
+        self._airflow_last_current: tuple | None = None
+        self._source_references = {
+            **stable_sources(hass, entry.data),
+            **{key: binding.reference for key, binding in self.heaters.items()},
+        }
         self.sources = resolve_sources(hass, self._source_references)
+        self.meter_references = {
+            key: self._source_references[key]
+            for key in self.sources
+            if key == CONF_POWER or HEATER_FIELDS.get(key) == "heater_power"
+        }
+        self.conflicted_meters = set()
         self._bound_sources = dict(self.sources)
         self._subscriptions: list[Callable[[], None]] = []
         self._unsub_stop: Callable[[], None] | None = None
         self._state_subscriptions: list[Callable[[], None]] = []
         self._active = False
         self.subscription_error = False
-        self.max_age = effective_max_age(entry.data.get(CONF_MAX_AGE, DEFAULT_MAX_AGE))
+        self.max_ages = source_max_ages(entry.data, entry.options)
+        self.max_ages.update(
+            {key: binding.age for key, binding in self.heaters.items()}
+        )
+        self.policy_since: dict[str, datetime] = {}
+        self._configuration = self._reload_settings(entry)
+        self._instance_title = entry.title
+        self._reports: dict[str, tuple[datetime, tuple]] = {}
+        self._future_view_exclusions: dict[str, datetime] = {}
+        self.last_reports: dict[str, datetime] = {}
+        self.last_values: dict[str, tuple] = {}
+        self._age_deadline: datetime | None = None
+        self._unsub_age: Callable[[], None] | None = None
         self.capabilities: dict[str, Any] = {}
         self.history = None
         self._identities: dict[str, SourceIdentity] = {}
         self._identity_epochs = {}
+        self._heater_cache_floor = {}
         self._history_events = OrderedDict()
+        self._heater_events = OrderedDict()
         self._history_event_sizes = {}
         self._history_cache_bytes = 0
         self.delivery_guard = DeliveryGuard(
             [
                 {key: self._source_references[key] for key in self.sources},
                 self.sources,
+                *(
+                    [{key: b.heater_id for key, b in self.heaters.items()}]
+                    if self.heaters
+                    else []
+                ),
             ]
         )
         self._binding_generations = {}
@@ -85,11 +131,85 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             Split(split_id, self.sources[CONF_CLIMATE], group_id, zone_id),
             OutdoorGroup(group_id, (split_id,), self.sources.get(CONF_POWER)),
             ThermalZone(zone_id, (split_id,), self.sources[CONF_ROOM]),
+            tuple(
+                ThermalSource(identifier, (heater["zone_id"],), heater["type"])
+                for identifier, heater in entry.options.get(CONF_HEATERS, {}).items()
+            ),
+        )
+        if any(source.zone_ids != (zone_id,) for source in self.topology.sources):
+            raise ValueError("invalid_heater_zone")
+
+    def field_for_role(self, role: str) -> str:
+        return self.role_fields[role]
+
+    def meter_owner(self, field):
+        return (
+            self.entry.entry_id,
+            self.heaters[field].heater_id if field in self.heaters else None,
+        )
+
+    def current_meter_conflicts(self):
+        return meter_conflicts(
+            self.hass,
+            {
+                field: (self.meter_owner(field), reference)
+                for field, reference in self.meter_references.items()
+            },
         )
 
     @staticmethod
-    def field_for_role(role: str) -> str:
-        return ROLE_FIELDS[role]
+    def _reload_settings(entry):
+        return (
+            dict(entry.data),
+            {
+                key: value
+                for key, value in entry.options.items()
+                if key not in (CONF_SOURCE_MAX_AGES, CONF_HEATERS)
+            },
+            tuple(
+                (
+                    identifier,
+                    heater["name"],
+                    heater["type"],
+                    heater["zone_id"],
+                    {
+                        role: observation[0]
+                        for role, observation in heater["observations"].items()
+                    },
+                )
+                for identifier, heater in entry.options.get(CONF_HEATERS, {}).items()
+            ),
+        )
+
+    async def async_entry_updated(self, hass, entry) -> None:
+        """Change labels and policy in place; source and storage retain reload."""
+        if self._configuration != self._reload_settings(entry):
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+            return
+        if not self.active:
+            return
+        if self._instance_title != entry.title:
+            self._instance_title = entry.title
+            registry = dr.async_get(hass)
+            device = registry.async_get_device_by_identifier(
+                (DOMAIN, entry.entry_id), entry.entry_id
+            )
+            if device is not None:
+                # Change the integration's default only, not name_by_user or IDs.
+                registry.async_update_device(device.id, name=entry.title)
+        ages = source_max_ages(entry.data, entry.options)
+        ages.update(
+            {
+                key: binding.age
+                for key, binding in heater_bindings(entry.options).items()
+            }
+        )
+        changed = {field for field, age in ages.items() if age != self.max_ages[field]}
+        if changed:
+            now = dt_util.utcnow()
+            self.max_ages = ages
+            self.policy_since.update(dict.fromkeys(changed, now))
+            self.async_snapshot(now, policy_fields=changed)
 
     @callback
     def async_start(self) -> None:
@@ -176,6 +296,33 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         return self._active
 
     @property
+    def event_cache_statistics(self):
+        """Runtime recognition only; admission is independent of persistence."""
+        from .event_budget import MAX_CACHE_BYTES, MAX_EVENT_BYTES, MAX_EVENT_NODES
+
+        return {
+            "retained_events": len(self._history_events),
+            "retained_heater_events": len(self._heater_events),
+            "accounted_bytes": self._history_cache_bytes,
+            "limits": {
+                "events": HISTORY_EVENT_LIMIT,
+                "heater_events": HEATER_EVENT_LIMIT,
+                "accounted_bytes": MAX_CACHE_BYTES,
+                "event_bytes": MAX_EVENT_BYTES,
+                "event_nodes": MAX_EVENT_NODES,
+            },
+            "admission_rejections": self.history.status.get(
+                "event_cache_rejections", 0
+            ),
+            "capacity_evictions": self.history.status.get("event_cache_evictions", 0),
+            "recognized_deliveries": self.history.status.get("event_cache_hits", 0),
+            "recognized_events_retired": self.history.status.get(
+                "event_cache_recheck_retirements", 0
+            ),
+            "scope": "runtime_delivery_recognition_not_storage_drops",
+        }
+
+    @property
     def health_status(self) -> str:
         """Assess selected sources, not unsupported optional climate attributes."""
         if self.subscription_error or not self.last_update_success:
@@ -204,50 +351,95 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         """Current view stays current; history also consumes each event payload."""
         if not self._active:
             return
-        if self.history is None or self.history.closed:
-            self.async_snapshot()
-            return
         now = dt_util.utcnow()
-        current = self._collect(now)
+        states = self._read_states(now)
+        history = self.history
+        recognized = history and event in self._history_events
+        if history is None or history.closed:
+            if not recognized:
+                self._event_samples(event, states, now)
+            self._publish(self._current_samples(states, now), now)
+            return
         # Consume a recognized delivery exactly once, before consulting the
         # current binding or clock. Even an initially unprocessable delivery
         # must not gain evidence on replay. The cache is runtime-local/bounded.
-        if event in self._history_events:
+        if recognized:
             from .event_budget import retained_size
 
+            history.status["event_cache_hits"] = (
+                history.status.get("event_cache_hits", 0) + 1
+            )
             size = retained_size(event)
             if size is None:
                 self._history_events.pop(event)
+                self._heater_events.pop(event, None)
                 self._history_cache_bytes -= self._history_event_sizes.pop(event)
+                history.status["event_cache_recheck_retirements"] = (
+                    history.status.get("event_cache_recheck_retirements", 0) + 1
+                )
                 self.delivery_guard.retire()
-            self.history.ingest(current, "snapshot")
-            self.async_set_updated_data(current)
+                history.status["event_cache_accounted_bytes"] = (
+                    self._history_cache_bytes
+                )
+            current = self._current_samples(states, now)
+            self._ingest_event_snapshot(current)
+            self._publish(current, now)
             return
         from .event_budget import MAX_CACHE_BYTES, retained_size
         from .history import digest, direct_times_valid
 
         occurrence = digest([self.history.session, self.history.next_occurrence()])
+        entity_id = event.data["entity_id"]
+        # Record the durable exclusion before this delivery can advance it
+        # (including when the event graph itself is refused or evicts another).
+        airflow_preexcluded = self.delivery_guard.excludes(
+            CONF_CLIMATE, event.time_fired
+        )
         size = retained_size(event)
         if size is not None:
+            heater_event = any(self.sources[key] == entity_id for key in self.heaters)
+            # Make room among *previous* deliveries. Retirement cannot exclude
+            # the incoming occurrence merely because it needs a cache slot.
+            while self._history_events and (
+                len(self._history_events) >= HISTORY_EVENT_LIMIT
+                or self._history_cache_bytes + size > MAX_CACHE_BYTES
+                or (heater_event and len(self._heater_events) >= HEATER_EVENT_LIMIT)
+            ):
+                if self._heater_events and (
+                    not heater_event or len(self._heater_events) >= HEATER_EVENT_LIMIT
+                ):
+                    retired, _ = self._heater_events.popitem(last=False)
+                    del self._history_events[retired]
+                else:
+                    retired, _ = self._history_events.popitem(last=False)
+                    self._heater_events.pop(retired, None)
+                self._history_cache_bytes -= self._history_event_sizes.pop(retired)
+                history.status["event_cache_evictions"] = (
+                    history.status.get("event_cache_evictions", 0) + 1
+                )
+                self.delivery_guard.retire()
             self._history_events[event] = occurrence
             self._history_event_sizes[event] = size
             self._history_cache_bytes += size
+            if heater_event:
+                self._heater_events[event] = None
         else:
             self.history.status["event_cache_rejections"] = (
                 self.history.status.get("event_cache_rejections", 0) + 1
             )
             self.delivery_guard.remember("unscoped", event.time_fired)
             self.delivery_guard.retire()
-        while (
-            len(self._history_events) > HISTORY_EVENT_LIMIT
-            or self._history_cache_bytes > MAX_CACHE_BYTES
-        ):
-            retired, _ = self._history_events.popitem(last=False)
-            self._history_cache_bytes -= self._history_event_sizes.pop(retired)
-            self.delivery_guard.retire()
+        event_samples = self._event_samples(event, states, now, airflow_preexcluded)
+        current = self._current_samples(states, now)
         self.history.status["event_cache_accounted_bytes"] = self._history_cache_bytes
-        entity_id = event.data["entity_id"]
         state = event.data.get("new_state")
+        old = event.data.get("old_state")
+        unchanged = event.event_type == EVENT_STATE_REPORTED or (
+            old is not None
+            and state is not None
+            and old.state == state.state
+            and old.attributes == state.attributes
+        )
         if entity_id not in self.sources.values():
             self.delivery_guard.remember("unscoped", event.time_fired)
         for key, resolved in self.sources.items():
@@ -260,32 +452,260 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 SourceIdentity.ENTITY_ID_ONLY,
             ):
                 continue
-            # State.last_reported may mutate after a state_changed event.
-            # state_reported carries its immutable date in the event data.
-            report = event.data.get("last_reported") or (
-                state.last_updated if state else None
-            )
-            effective = report if state else event.time_fired
             epoch = self._identity_epochs[key]
-            if (
-                state is None
-                or self.hass.states.get(entity_id) is not state
-                or not direct_times_valid(effective, report, now, epoch[1])
-                or event.time_fired <= epoch[1]
-                or not effective <= event.time_fired <= now
-                or self.history.status["state"] != "ok"
-                or not self.delivery_guard.allows(key, event.time_fired)
-            ):
-                identity = SourceIdentity.NOT_CHECKED
-            samples = sample_source(state, key, identity, now, self.max_age, report)
-            self.history.ingest(
-                samples,
-                "direct",
-                event_at=effective,
-                occurrence_id=occurrence,
+            samples = event_samples.get(key, {})
+            if not samples:
+                continue
+            verified_delivery = (
+                state is not None
+                and states[key] is state
+                and event.time_fired > epoch[1]
+                and self.history.status["state"] == "ok"
+                and self.delivery_guard.allows(key, event.time_fired)
             )
-        self.history.ingest(current, "snapshot")
-        self.async_set_updated_data(current)
+            for role, sample in samples.items():
+                report = sample.reported_at
+                effective = report or (
+                    state.last_updated
+                    if state is not None and role in AIRFLOW_ROLES
+                    else event.time_fired
+                )
+                policy_since = self.policy_since.get(key)
+                prior_policy = policy_since is not None and effective <= policy_since
+                if prior_policy and report is not None:
+                    # An unrecognized late payload must not acquire the new policy.
+                    sample = sample.with_report(report, 0)
+                if not (
+                    verified_delivery
+                    and direct_times_valid(effective, report, now, epoch[1])
+                    and not prior_policy
+                    and effective <= event.time_fired <= now
+                ):
+                    sample = replace(sample, source_identity=SourceIdentity.NOT_CHECKED)
+                self.history.ingest(
+                    {role: sample},
+                    "direct",
+                    event_at=effective,
+                    occurrence_id=occurrence,
+                    unchanged_report=unchanged,
+                    producer_verified=(
+                        key in self.heaters
+                        and state is not None
+                        and states[key] is state
+                        and identity == SourceIdentity.REGISTRY_VERIFIED
+                    )
+                    or (
+                        role in AIRFLOW_ROLES
+                        and verified_delivery
+                        and identity == SourceIdentity.REGISTRY_VERIFIED
+                    ),
+                )
+        self._ingest_event_snapshot(current)
+        self._publish(current, now)
+
+    def _ingest_event_snapshot(self, data):
+        # The state machine can already contain a later write. Its cached
+        # setting must not create a second transition at the earlier callback.
+        self.history.ingest(
+            {
+                role: sample
+                for role, sample in data.items()
+                if role not in AIRFLOW_ROLES
+            },
+            "snapshot",
+        )
+
+    @staticmethod
+    def _signature(state, sample, role):
+        """Relevant normalized value and metadata only, never a heartbeat."""
+        return (
+            sample.value,
+            measurement_unit(state) if state and role not in AIRFLOW_ROLES else None,
+            sample.numeric_valid,
+            sample.metadata_valid,
+            sample.assumed_state,
+            sample.attribute_status,
+            sample.setting_support,
+        )
+
+    def _heater_delivery_belongs(self, field, state, current, fired, report, now):
+        """Attribution is a prerequisite, not a weaker quality classification."""
+        floor = self._heater_cache_floor[field]
+        if state is None or state is not current or fired <= floor:
+            return False
+        if report is not None and report <= floor:
+            return False
+        guard = self.delivery_guard
+        if guard.excludes(field, fired):
+            return False
+        if not self.history or guard.state == "ready":
+            return True
+        if guard.state == "restoring":
+            return False
+        # Durable coverage is unknown. Only a State changed since binding
+        # witnesses a new producer delivery; it still cannot certify the time.
+        return floor < state.last_updated <= now
+
+    def _event_samples(
+        self, event, states, now, airflow_preexcluded=False
+    ) -> dict[str, dict[str, Sample]]:
+        """Separate relevant HA reports from unrelated writes and quality changes."""
+        entity_id = event.data["entity_id"]
+        state = event.data.get("new_state")
+        old = event.data.get("old_state")
+        repeated = event.event_type == EVENT_STATE_REPORTED
+        # State.last_reported mutates; the HA event supplies the immutable date.
+        report = (
+            event.data.get("last_reported")
+            if repeated
+            else (state.last_updated if state else None)
+        )
+        result = {}
+        for field, resolved in self.sources.items():
+            identity = self._identities[field]
+            if (
+                resolved != entity_id
+                or field in self.conflicted_meters
+                or identity
+                not in (
+                    SourceIdentity.REGISTRY_VERIFIED,
+                    SourceIdentity.ENTITY_ID_ONLY,
+                )
+            ):
+                continue
+            if field in self.heaters and not self._heater_delivery_belongs(
+                field, state, states[field], event.time_fired, report, now
+            ):
+                continue
+            age = self.max_ages[field]
+            current = state is not None and state is states[field]
+            latest = current and report == state.last_reported
+            if latest and max(report, event.time_fired) > now:
+                self._future_view_exclusions[field] = max(
+                    report,
+                    event.time_fired,
+                    self._future_view_exclusions.get(field, now),
+                )
+            future_exclusion = self._future_view_exclusions.get(field)
+            restored = state is not None and is_restored(state)
+            old_restored = old is not None and is_restored(old)
+            latest_current = False
+            if field == CONF_CLIMATE and latest:
+                # The native current write is an additional witness that two
+                # distinct State objects at one instant are not the same
+                # callback. No graph is retained, nor does it certify a UUID.
+                witness = (id(state), report, event.time_fired)
+                latest_current = witness != self._airflow_last_current
+                self._airflow_last_current = witness
+            elif (
+                field == CONF_CLIMATE
+                and not repeated
+                and state is None
+                and states[field] is None
+                and old is not None
+                and self._airflow_last_current is not None
+                and id(old) == self._airflow_last_current[0]
+                and self._airflow_last_current[2] <= event.time_fired
+            ):
+                # Removal consumes the previous current-State witness once.
+                # Neither the removed object nor its event graph is retained.
+                latest_current = True
+                self._airflow_last_current = None
+            airflow = field == CONF_CLIMATE and (
+                self._airflow_floor < event.time_fired <= now
+                and (report is None or self._airflow_floor < report <= event.time_fired)
+                and (not airflow_preexcluded or latest_current)
+            )
+            before = sample_source(old, field, identity, now, age, airflow=airflow)
+            after = sample_source(state, field, identity, now, age, airflow=airflow)
+            new_roles = set()
+            if airflow:
+                new_roles = set(discovered_airflow(after)) - self.airflow_seen
+                self.airflow_seen.update(discovered_airflow(before))
+                self.airflow_seen.update(new_roles)
+            result[field] = selected = {}
+            for role, sample in after.items():
+                optional_setting = role in AIRFLOW_ROLES
+                if optional_setting and role not in self.airflow_seen:
+                    continue
+                previous = before[role]
+                signature = self._signature(state, sample, role)
+                old_signature = self._signature(old, previous, role)
+                comparable = previous.value is not None and not old_restored
+                last = self.last_values.get(role) if current else None
+                has_value = sample.value is not None and not restored
+                relevant = has_value and (
+                    repeated
+                    # HA force_update may emit state_changed for an exact rewrite.
+                    or (
+                        comparable
+                        and old.state == state.state
+                        and old.attributes == state.attributes
+                    )
+                    or (
+                        comparable
+                        and previous.value != sample.value
+                        and role_value(old, role) != role_value(state, role)
+                    )
+                    or (
+                        optional_setting
+                        and role in OPTION_ROLES
+                        and previous.setting_support != sample.setting_support
+                        and comparable
+                    )
+                    # Reappearance alone is not proof of a new value. An actual
+                    # changed value after a gap needs a comparable prior value.
+                    or (
+                        not comparable
+                        and (
+                            (old is None and last is None)
+                            or (
+                                optional_setting
+                                and last is None
+                                and not old_restored
+                                and previous.availability == "available"
+                            )
+                            or (
+                                last is not None
+                                and (
+                                    old is None
+                                    or role_value(old, role) != role_value(state, role)
+                                )
+                                and last[2] == signature[1]
+                                and last[0] != sample.value
+                            )
+                        )
+                    )
+                )
+                if relevant and report is not None:
+                    selected[role] = sample.with_report(report, age)
+                    prior_report = self.last_reports.get(role)
+                    if (
+                        latest
+                        and self._identity_epochs[field][1]
+                        <= report
+                        <= event.time_fired
+                        <= now
+                        and (
+                            field not in self.policy_since
+                            or report > self.policy_since[field]
+                        )
+                        and (future_exclusion is None or report > future_exclusion)
+                        and not self.delivery_guard.excludes(field, event.time_fired)
+                        and (prior_report is None or report >= prior_report)
+                    ):
+                        self._reports[role] = (report, signature)
+                        self.last_reports[role] = report
+                elif not repeated and (
+                    role in new_roles
+                    or previous.availability != sample.availability
+                    or old_restored != restored
+                    or old_signature != signature
+                ):
+                    selected[role] = sample
+                    if latest:
+                        self._reports.pop(role, None)
+        return result
 
     @callback
     def _stopping(self, event: Event) -> None:
@@ -300,7 +720,9 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
     def async_stop(self) -> None:
         """Idempotently remove subscriptions and timer, including setup failure."""
         self._active = False
+        self._cancel_age_timer()
         self._history_events.clear()
+        self._heater_events.clear()
         self._history_event_sizes.clear()
         self._history_cache_bytes = 0
         if self.history:
@@ -314,21 +736,63 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             self._unsub_stop = None
 
     @callback
-    def async_snapshot(self, now: datetime | None = None) -> None:
+    def async_snapshot(
+        self, now: datetime | None = None, *, policy_fields: set[str] | None = None
+    ) -> None:
         """Sample cached HA states only; never treat this as a new measurement."""
         if not self._active:
             return
-        data = self._collect(now)
+        now = now or dt_util.utcnow()
+        data = self._current_samples(self._read_states(now), now)
         if self.history:
-            self.history.ingest(data, "snapshot")
+            self.history.ingest(data, "snapshot", policy_fields=policy_fields)
+        self._publish(data, now)
+
+    def _cancel_age_timer(self) -> None:
+        if self._unsub_age is not None:
+            self._unsub_age()
+            self._unsub_age = None
+        self._age_deadline = None
+
+    @callback
+    def _age_expired(self, scheduled: datetime) -> None:
+        self._unsub_age = None
+        self._age_deadline = None
+        self.async_snapshot(max(scheduled, dt_util.utcnow()))
+
+    def _schedule_age(self, data: dict[str, Sample], now: datetime) -> None:
+        """One bounded timer; a rapid report need not postpone an existing wake."""
+        deadline = min(
+            (
+                sample.reported_at
+                + timedelta(
+                    seconds=self.max_ages[self.field_for_role(role)], microseconds=1
+                )
+                for role, sample in data.items()
+                if sample.usable and sample.reported_at
+            ),
+            default=None,
+        )
+        if deadline is None:
+            self._cancel_age_timer()
+        elif deadline > now and (
+            self._age_deadline is None or deadline < self._age_deadline
+        ):
+            self._cancel_age_timer()
+            self._age_deadline = deadline
+            self._unsub_age = async_track_point_in_utc_time(
+                self.hass, self._age_expired, deadline
+            )
+
+    def _publish(self, data: dict[str, Sample], now: datetime) -> None:
+        self._schedule_age(data, now)
         self.async_set_updated_data(data)
 
     @callback
-    def _collect(self, now: datetime | None = None) -> dict[str, Sample]:
-        """Read a latest-state view without publishing or renewing source time."""
+    def _read_states(self, now: datetime):
+        """Resolve guarded bindings before reading any source."""
         self._resolve_and_bind()
-        now = now or dt_util.utcnow()
-        data = {}
+        self.conflicted_meters = self.current_meter_conflicts()
         identities = {}
         states = {}
         for key, entity_id in self.sources.items():
@@ -343,10 +807,15 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 identity = SourceIdentity.REBIND_PENDING
             identities[key] = identity
             epoch = self._identity_epochs.get(key)
-            signature = (entity_id, identity)
+            signature = (entity_id, identity, key in self.conflicted_meters)
             if epoch is None or epoch[0] != signature:
                 if epoch is not None:
                     self.delivery_guard.unscoped()
+                    for role, field in self.role_fields.items():
+                        if field == key:
+                            self._reports.pop(role, None)
+                            self.last_reports.pop(role, None)
+                            self.last_values.pop(role, None)
                 self._identity_epochs[key] = (signature, now)
                 self._binding_generations[key] = (
                     self._binding_generations.get(key, 0) + 1
@@ -356,18 +825,62 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 self.hass.states.get(entity_id)
                 if identity
                 in (SourceIdentity.REGISTRY_VERIFIED, SourceIdentity.ENTITY_ID_ONLY)
+                and key not in self.conflicted_meters
                 else None
             )
-        climate = states[CONF_CLIMATE]
-        self.capabilities = capabilities(climate)
+            if key in self.heaters and (epoch is None or epoch[0] != signature):
+                # A cached State (including a future date) predates this binding.
+                self._heater_cache_floor[key] = (
+                    max(now, states[key].last_reported) if states[key] else now
+                )
+            if key == CONF_CLIMATE and (epoch is None or epoch[0] != signature):
+                self._airflow_floor = (
+                    max(now, states[key].last_reported) if states[key] else now
+                )
+                self._airflow_last_current = None
+        self.capabilities = capabilities(states[CONF_CLIMATE])
         self._identities = identities
+        return states
+
+    def _current_samples(self, states, now: datetime) -> dict[str, Sample]:
+        """Evaluate cache without converting a cached value into report evidence."""
+        data = {}
         for key, state in states.items():
-            data.update(sample_source(state, key, identities[key], now, self.max_age))
+            age = self.max_ages[key]
+            restored = state is not None and is_restored(state)
+            samples = sample_source(
+                state, key, self._identities[key], now, age, airflow=True
+            )
+            if key == CONF_CLIMATE:
+                self.airflow_seen.update(discovered_airflow(samples))
+            for role, sample in samples.items():
+                known = self._reports.get(role)
+                signature = self._signature(state, sample, role)
+                if (
+                    known is not None
+                    and not restored
+                    and sample.value is not None
+                    and known[1] == signature
+                ):
+                    sample = sample.with_report(known[0], age)
+                else:
+                    self._reports.pop(role, None)
+                if sample.value is not None and not restored:
+                    self.last_values[role] = (
+                        sample.value,
+                        sample.unit,
+                        signature[1],
+                    )
+                data[role] = sample
         return data
 
     async def _async_update_data(self) -> dict[str, Sample]:
         """Manual refresh is also only a cached-state snapshot."""
-        data = self._collect() if self._active else self.data
-        if self._active and self.history:
+        if not self._active:
+            return self.data
+        now = dt_util.utcnow()
+        data = self._current_samples(self._read_states(now), now)
+        self._schedule_age(data, now)
+        if self.history:
             self.history.ingest(data, "snapshot")
         return data

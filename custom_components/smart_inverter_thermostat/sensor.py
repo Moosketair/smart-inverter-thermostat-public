@@ -14,8 +14,10 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .airflow import AIRFLOW_ROLES, MODE_OPTIONS
 from .const import DOMAIN
 from .coordinator import ObservationCoordinator, SITConfigEntry
+from .ha_adapter import discovered_airflow
 
 DESCRIPTIONS = (
     SensorEntityDescription(
@@ -26,6 +28,7 @@ DESCRIPTIONS = (
     ),
     SensorEntityDescription(key="state", translation_key="observed_mode"),
     SensorEntityDescription(key="hvac_action", translation_key="observed_action"),
+    *(SensorEntityDescription(key=key, translation_key=key) for key in MODE_OPTIONS),
     *(
         SensorEntityDescription(
             key=key,
@@ -70,13 +73,47 @@ async def async_setup_entry(
             and registered.unique_id in retired
         ):
             registry.async_remove(registered.entity_id)
-    async_add_entities(
-        [
-            ObservationSensor(coordinator, description)
-            for description in DESCRIPTIONS
-            if description.key == "source_health" or description.key in coordinator.data
-        ]
-    )
+    added = set()
+    existing = {
+        item.unique_id
+        for item in er.async_entries_for_config_entry(registry, entry.entry_id)
+        if item.platform == DOMAIN and item.domain == "sensor"
+    }
+
+    @callback
+    def add_available() -> None:
+        entities = []
+        discovered = set(discovered_airflow(coordinator.data))
+        for description in DESCRIPTIONS:
+            key = description.key
+            if key in added or (key != "source_health" and key not in coordinator.data):
+                continue
+            if (
+                key in MODE_OPTIONS
+                and f"{entry.entry_id}_{key}" not in existing
+                and key not in discovered
+            ):
+                continue
+            if (
+                key
+                in ("target_low", "target_high", "hvac_action", "setpoint", "internal")
+                and f"{entry.entry_id}_{key}" not in existing
+                and coordinator.data[key].value is None
+            ):
+                feature = {
+                    "setpoint": "target_temperature",
+                    "target_low": "target_temperature_range",
+                    "target_high": "target_temperature_range",
+                }.get(key)
+                if not coordinator.capabilities.get(feature):
+                    continue
+            entities.append(ObservationSensor(coordinator, description))
+            added.add(key)
+        if entities:
+            async_add_entities(entities)
+
+    add_available()
+    entry.async_on_unload(coordinator.async_add_listener(add_available))
 
 
 class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity):
@@ -105,9 +142,11 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
         """Compare semantic state only; ignore changing evaluation time/age."""
         if self.entity_description.key == "source_health":
             return (self.native_value, self.extra_state_attributes)
+        role = self.entity_description.key
         return (
-            self.coordinator.data[self.entity_description.key],
+            self.coordinator.data[role],
             self.coordinator.last_update_success,
+            self.coordinator.data[MODE_OPTIONS[role]] if role in MODE_OPTIONS else None,
         )
 
     @callback
@@ -137,6 +176,24 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
         return sample.value if sample.usable else None
 
     @property
+    def capability_attributes(self) -> dict[str, Any] | None:
+        """HA publishes capabilities even when the selected mode is unavailable."""
+        if options_role := MODE_OPTIONS.get(self.entity_description.key):
+            options = self.coordinator.data[options_role]
+            health = options.health()
+            # HA persists capability attributes in its registry. Do not write
+            # it just because an unchanged declaration was reconfirmed.
+            health.pop("reported_at")
+            return {
+                "semantics": "ha_declared_setting_not_physical_feedback",
+                "declared_modes": list(options.value)
+                if options.value is not None
+                else None,
+                "declared_modes_health": health,
+            }
+        return super().capability_attributes
+
+    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Explain quality without copying arbitrary source attributes."""
         if self.entity_description.key == "source_health":
@@ -148,10 +205,15 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
                         if name != "reported_at"
                     }
                     for key, sample in self.coordinator.data.items()
+                    if key not in self.coordinator.heaters and key not in AIRFLOW_ROLES
                 },
                 "subscription_error": self.coordinator.subscription_error,
                 "observer_update_success": self.coordinator.last_update_success,
-                "max_age_seconds": self.coordinator.max_age,
+                "source_max_age_seconds": {
+                    key: age
+                    for key, age in self.coordinator.max_ages.items()
+                    if key not in self.coordinator.heaters
+                },
             }
         sample = self.coordinator.data[self.entity_description.key]
         return {

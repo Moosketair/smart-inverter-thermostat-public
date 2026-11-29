@@ -10,6 +10,15 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
+from .airflow import (
+    AIRFLOW_ROLES,
+    OPTION_ROLES,
+    SUPPORT_STATES,
+    mode_options,
+    private_mode,
+    valid_mode,
+)
+from .heaters import HEATER_DOMAINS, HEATER_TEXT
 from .observation import (
     Availability,
     Freshness,
@@ -35,6 +44,8 @@ ROLES = frozenset(
         "outdoor",
         "desired_temperature",
         "group_power",
+        *HEATER_DOMAINS,
+        *AIRFLOW_ROLES,
     )
 )
 CONFIRMATION_FIELDS = {"recorder_confirmed_at", "confirmation_collected_at"}
@@ -111,7 +122,7 @@ class HistoricalObservation:
     source_id: str
     role: str
     zone_id: str | None
-    group_id: str
+    group_id: str | None
     value: float | str | None
     unit: str | None
     reported_at: str | None
@@ -142,9 +153,19 @@ class HistoricalObservation:
     order_basis: str = "storage_commit"
     recorder_confirmed_at: str | None = None
     confirmation_collected_at: str | None = None
+    heater_id: str | None = None
+    attribute_status: str | None = None
+    setting_support: str | None = None
 
     def payload(self) -> dict:
-        return asdict(self)
+        row = asdict(self)
+        if self.heater_id is None:
+            del row["heater_id"]
+        if self.attribute_status is None:
+            del row["attribute_status"]
+        if self.setting_support is None:
+            del row["setting_support"]
+        return row
 
     @property
     def effective_at(self) -> str:
@@ -165,6 +186,20 @@ def validate_record(row: dict) -> None:
     if not isinstance(row, dict):
         raise ValueError("invalid_record_fields")
     row = record_defaults(row)
+    row.setdefault("heater_id", None)
+    support = row.setdefault("setting_support", None)
+    reason = row.setdefault("attribute_status", None)
+    role = row.get("role")
+    setting = role in AIRFLOW_ROLES
+    options = role in OPTION_ROLES
+    if reason is not None and (
+        (not setting and role not in ("target_low", "target_high", "hvac_action"))
+        or reason not in ("unsupported", "attribute_absent", "attribute_null")
+        or (reason == "unsupported" and role not in ("target_low", "target_high"))
+        or row.get("value") is not None
+        or row.get("availability") != "available"
+    ):
+        raise ValueError("invalid_attribute_status")
     if set(row) != set(HistoricalObservation.__dataclass_fields__):
         raise ValueError("invalid_record_fields")
     if (
@@ -175,6 +210,7 @@ def validate_record(row: dict) -> None:
     for key in (
         "observation_id",
         "source_id",
+        "heater_id",
         "zone_id",
         "group_id",
         "match_key",
@@ -183,6 +219,8 @@ def validate_record(row: dict) -> None:
         "cache_key",
     ):
         value = row[key]
+        if key in ("group_id", "heater_id") and value is None:
+            continue
         if (
             key in ("zone_id", "binding_id", "occurrence_id", "cache_key")
             and value is None
@@ -196,9 +234,45 @@ def validate_record(row: dict) -> None:
             raise ValueError("invalid_identifier")
     if row["role"] not in ROLES:
         raise ValueError("invalid_role")
+    if (
+        ((support is not None) != (options and row["availability"] == "available"))
+        or (support is not None and support not in SUPPORT_STATES)
+        or (
+            setting
+            and (
+                row["origin"] == "recorder"
+                or row["numeric_valid"] is not None
+                or row["reference_eligible"]
+                or row["zone_id"] is None
+                or (row["origin"] == "direct" and row["event_at"] is None)
+            )
+        )
+    ):
+        raise ValueError("invalid_airflow_evidence")
+    supplementary = row["role"] in HEATER_DOMAINS
+    if (
+        supplementary != (row["heater_id"] is not None)
+        or supplementary != (row["group_id"] is None)
+        or (
+            supplementary
+            and (
+                not row["zone_id"]
+                or row["reference_eligible"]
+                or row["origin"] == "recorder"
+            )
+        )
+    ):
+        raise ValueError("invalid_heater_scope")
     value = row["value"]
     if value is not None:
-        if isinstance(value, str):
+        if setting:
+            if options:
+                normalized = mode_options(value)
+                if normalized is None or tuple(value) != normalized:
+                    raise ValueError("invalid_airflow_options")
+            elif not valid_mode(value):
+                raise ValueError("invalid_airflow_mode")
+        elif isinstance(value, str):
             modes = {
                 "off",
                 "heat",
@@ -218,8 +292,16 @@ def validate_record(row: dict) -> None:
                 "defrosting",
                 "preheating",
             }
-            if row["role"] not in ("state", "hvac_action") or value not in (
-                modes if row["role"] == "state" else actions
+            if row["role"] not in {
+                "state",
+                "hvac_action",
+                *HEATER_TEXT,
+            } or value not in (
+                {"on", "off"}
+                if row["role"] == "heater_state"
+                else modes
+                if row["role"] in ("state", "heater_mode")
+                else actions
             ):
                 raise ValueError("invalid_state")
         elif (
@@ -336,16 +418,29 @@ def validate_record(row: dict) -> None:
         raise ValueError("invalid_order")
     if row["order_basis"] not in ("received", "storage_commit", "legacy_storage"):
         raise ValueError("invalid_order_basis")
-    if row["quality"] != "valid" and value is not None:
+    if (
+        row["quality"] != "valid"
+        and value is not None
+        and not (
+            setting
+            and row["origin"] == "direct"
+            and row["quality"] == "unknown"
+            and row["kind"] == "quality"
+            and row["availability"] == "available"
+            and row["metadata_valid"]
+            and report is None
+        )
+    ):
         raise ValueError("invalid_quality_value")
     if row["quality"] == "valid" and (
         value is None or row["availability"] != "available" or not row["metadata_valid"]
     ):
         raise ValueError("invalid_validity")
-    text = row["role"] in ("state", "hvac_action")
+    text = setting or row["role"] in {"state", "hvac_action", *HEATER_TEXT}
+    power = row["role"] in ("group_power", "heater_power")
     if text and row["numeric_valid"] is not None:
         raise ValueError("invalid_text_numeric_flag")
-    if row["unit"] != (None if text else "W" if row["role"] == "group_power" else "°C"):
+    if row["unit"] != (None if text else "W" if power else "°C"):
         raise ValueError("invalid_role_unit")
     if (
         row["availability"] in ("missing", "unavailable", "unknown")
@@ -353,13 +448,13 @@ def validate_record(row: dict) -> None:
     ) or (row["quality"] == "stale" and row["freshness"] != "stale"):
         raise ValueError("invalid_quality_axes")
     if value is not None and (
-        (text and (not isinstance(value, str) or row["unit"] is not None))
+        (text and not setting and not isinstance(value, str))
         or (
             not text
             and (
                 isinstance(value, str)
                 or row["numeric_valid"] is not True
-                or row["unit"] != ("W" if row["role"] == "group_power" else "°C")
+                or row["unit"] != ("W" if power else "°C")
             )
         )
     ):
@@ -374,6 +469,7 @@ def validate_record(row: dict) -> None:
             "target_low": "setpoint",
             "target_high": "setpoint",
             "group_power": "power",
+            "heater_power": "power",
         }.get(row["role"], row["role"])
         if normalize(value, kind, row["unit"]) is None:
             raise ValueError("implausible_value")
@@ -386,7 +482,8 @@ def historical(
     entity_key: str,
     role: str,
     zone: str,
-    group: str,
+    group: str | None,
+    heater_id: str | None = None,
     origin: str,
     kind: str = "report",
     late: bool = False,
@@ -403,7 +500,17 @@ def historical(
     """IDs ignore collection/origin for identical reports, not quality changes."""
     report = utc(sample.reported_at) if sample.reported_at else None
     collection = utc(collected_at or sample.observed_at)
-    value = sample.value if sample.usable else None
+    value = (
+        sample.value
+        if sample.usable
+        or (
+            role in AIRFLOW_ROLES
+            and origin == "direct"
+            and sample.quality == Quality.UNKNOWN
+            and not sample.restored
+        )
+        else None
+    )
     semantic = [
         value,
         sample.unit,
@@ -415,6 +522,8 @@ def historical(
         sample.numeric_valid,
         sample.metadata_valid,
     ]
+    if role in AIRFLOW_ROLES:
+        semantic.extend((sample.attribute_status, sample.setting_support))
     observation_id = digest(
         [
             source,
@@ -498,6 +607,9 @@ def historical(
         cache_key=cache_key,
         acquisition_order=acquisition_order,
         order_basis="received" if acquisition_order else "storage_commit",
+        heater_id=heater_id,
+        attribute_status=sample.attribute_status,
+        setting_support=sample.setting_support,
     )
     if recorded_at is not None:
         from dataclasses import replace
@@ -511,6 +623,32 @@ def historical(
             else "recorder_last_updated",
         )
     return result
+
+
+def export_airflow_value(role, value, salt):
+    """Opaque label aliases correlate both declarations and choices in one export."""
+    if role not in AIRFLOW_ROLES or value is None or salt is None:
+        return value
+
+    def public(label):
+        return (
+            "mode:" + digest([salt, "airflow_label", label])[:24]
+            if private_mode(label)
+            else label
+        )
+
+    return [public(label) for label in value] if role in OPTION_ROLES else public(value)
+
+
+def csv_value(value):
+    """Encode bounded collections as JSON and defend all text cells."""
+    if isinstance(value, (list, tuple)):
+        return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
+    if isinstance(value, str) and value.lstrip().startswith(
+        ("=", "+", "-", "@", "\t", "\r")
+    ):
+        return "'" + value
+    return value
 
 
 def export_records(
@@ -535,6 +673,9 @@ def export_records(
         "match_key",
         "cache_key",
     }
+    with_airflow = any(row.get("role") in AIRFLOW_ROLES for row in rows)
+    if not with_airflow:
+        allowed.discard("setting_support")
     base = min((row["collected_at"] for row in rows), default=None)
     if base is None:
         base = min((gap["start"] for gap in discontinuities or []), default=None)
@@ -553,18 +694,22 @@ def export_records(
     for row in rows:
         validate_record(row)
         row = record_defaults(row)
-        record = {key: row[key] for key in sorted(allowed)}
+        record = {key: row[key] for key in sorted(allowed) if key in row}
         record["effective_at"] = HistoricalObservation(**row).effective_at
+        record["value"] = export_airflow_value(
+            row["role"], row["value"], salt if anonymize else None
+        )
         if anonymize:
             for key in (
                 "source_id",
+                "heater_id",
                 "zone_id",
                 "group_id",
                 "observation_id",
                 "binding_id",
                 "occurrence_id",
             ):
-                if record[key] is not None:
+                if record.get(key) is not None:
                     record[key] = digest([salt, key, record[key]])[:24]
         if relative_time and anchor:
             for key in (
@@ -609,15 +754,7 @@ def export_records(
         writer.writeheader()
         for row in output:
             row = {"record_type": "observation", **row}
-            writer.writerow(
-                {
-                    key: "'" + value
-                    if isinstance(value, str)
-                    and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r"))
-                    else value
-                    for key, value in row.items()
-                }
-            )
+            writer.writerow({key: csv_value(value) for key, value in row.items()})
         for gap in gaps:
             writer.writerow({"record_type": "discontinuity", **gap})
         result = stream.getvalue()

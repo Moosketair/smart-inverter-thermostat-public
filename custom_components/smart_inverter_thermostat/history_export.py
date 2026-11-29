@@ -10,15 +10,18 @@ import secrets
 import time
 from datetime import datetime, timedelta
 
+from .airflow import AIRFLOW_ROLES
 from .history import (
     MAX_EXPORT_BYTES,
     ROLES,
+    csv_value,
     digest,
+    export_airflow_value,
     utc,
     validate_discontinuity,
     validate_record,
 )
-from .history_retention import HistoricalObservation, seconds
+from .history_retention import NUMERIC_ROLES, HistoricalObservation, resolution, seconds
 
 PAGE_LIMIT = 1000
 SESSION_SECONDS = 600
@@ -26,6 +29,7 @@ KINDS = frozenset(("raw", "transition", "aggregate"))
 ID_FIELDS = frozenset(
     (
         "source_id",
+        "heater_id",
         "zone_id",
         "group_id",
         "observation_id",
@@ -141,8 +145,12 @@ class ExportSession:
                     key: value
                     for key, value in row.items()
                     if key not in ("cache_key", "match_key")
+                    and not (key == "setting_support" and value is None)
                 }
                 record["effective_at"] = HistoricalObservation(**row).effective_at
+                record["value"] = export_airflow_value(
+                    row["role"], row["value"], self.salt if self.anonymize else None
+                )
                 record.update(record_type=kind, **details)
             else:
                 record = row
@@ -158,8 +166,13 @@ class ExportSession:
                 "retention_cutoff": self.snapshot["retention_cutoff"],
             }
         )
+        widths = {
+            role: resolution(role) for role in self.roles if role in NUMERIC_ROLES
+        }
+        unique_widths = set(widths.values())
+        with_airflow = any(role in AIRFLOW_ROLES for role in self.roles)
         metadata.update(
-            format_revision=4,
+            format_revision=6 if with_airflow else 5,
             schema_version=1,
             time_basis="relative_seconds" if self.relative else "utc",
             relative_reference="requested_start" if self.relative else None,
@@ -169,7 +182,14 @@ class ExportSession:
             page_size=self.page_size,
             next_cursor=next_cursor,
             complete=next_cursor is None,
-            resolution_seconds={"raw": None, "transition": None, "aggregate": 300},
+            resolution_seconds={
+                "raw": None,
+                "transition": None,
+                "aggregate": next(iter(unique_widths))
+                if len(unique_widths) == 1
+                else None,
+            },
+            aggregate_resolution_by_role=widths,
             coverage="retained_rows_not_continuous_coverage",
             aggregate_windows="whole_windows_overlapping_period",
             raw_aggregate_overlap="do_not_sum_resolutions_or_provenances",
@@ -232,18 +252,12 @@ class ExportSession:
                     "sealed",
                 }
             )
+            if not with_airflow:
+                fields.remove("setting_support")
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
             for row in rows:
-                writer.writerow(
-                    {
-                        key: "'" + value
-                        if isinstance(value, str)
-                        and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r"))
-                        else value
-                        for key, value in row.items()
-                    }
-                )
+                writer.writerow({key: csv_value(value) for key, value in row.items()})
             result = stream.getvalue()
         if len(result.encode()) > MAX_EXPORT_BYTES:
             raise ValueError("export_page_too_large")

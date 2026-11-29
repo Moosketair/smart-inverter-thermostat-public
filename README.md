@@ -1,10 +1,12 @@
 # Smart Inverter Thermostat
 
+![Icône Smart Inverter Thermostat / Smart Inverter Thermostat icon](custom_components/smart_inverter_thermostat/brand/icon.png)
+
 [Français](#français) · [English](#english) · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
 
 ## Français
 
-**`0.1.0-alpha.1` — version expérimentale, exclusivement passive.** Malgré son
+**`0.1.0-alpha.2` — version expérimentale, exclusivement passive.** Malgré son
 nom, cette version observe votre PAC air/air inverter ; elle ne la pilote pas.
 Elle ne régule pas, n'apprend pas et n'envoie aucune commande aux équipements,
 même en cas de panne ou lors du retrait. Elle lit les états Home Assistant (HA)
@@ -16,27 +18,41 @@ l'intégration. Ne pas installer sur une instance de production.
 - Configuration et reconfiguration FR/EN : une entité `climate` de la PAC et
   une sonde ambiante indépendante. Puissance électrique, température extérieure
   et référence de température souhaitée sont facultatives.
-- Affichage du mode, de l’activité déclarée, de la consigne observée, des
-  températures et de la qualité des sources. Un rapport HA ne prouve pas la
-  fraîcheur de la mesure physique. La puissance électrique n’est pas la
-  puissance thermique et ne permet pas de déduire l’activité du compresseur.
+- Mode, activité déclarée, consigne observée, températures et diagnostics.
+  La fraîcheur du rapport HA se règle par source ; elle ne prouve ni l’âge
+  de la mesure physique ni une panne pendant le silence.
+- Chauffages complémentaires de la zone, sur déclaration : état, mode,
+  activité, température locale ou puissance électrique selon les sources
+  choisies. Pas de détection automatique ni d’estimation d’apport. Une
+  température de chauffage n’est pas la température ambiante ; la puissance
+  électrique n’est ni la chaleur produite ni une preuve d’activité compresseur.
+- Ventilation, balayage générique et balayage horizontal : modes et listes
+  déclarés par la PAC dans HA, selon les capacités exposées. Pas de vitesse,
+  débit ou position physique confirmés. Un balayage générique ne désigne pas
+  nécessairement l’axe vertical.
 - Historique SQLite local désactivé par défaut : observations brutes et
   agrégats, rétention configurable et bornée par la capacité, import partiel
   de Recorder en lecture seule et exports locaux CSV/JSON paginés. Les exports
   pseudonymisés ne sont pas anonymes ; ne pas partager de lien signé ni de
   diagnostic brut. Recorder peut enregistrer les capteurs SIT selon les
   réglages HA, même lorsque l’historique SIT est désactivé.
+- Options administrateur : nom de l’instance, fraîcheur, chauffages,
+  conservation, résumé d’import et maintenance distincte. Agrégats de cinq
+  minutes pour la PAC et d’une heure pour la température et la puissance des
+  chauffages. Les réglages d’air sont catégoriels, sans agrégat. Ni eux ni les
+  chauffages ne sont reconstitués depuis Recorder. Ne pas additionner brut,
+  agrégats et transitions. Aucune utilisation de l’humidité.
 
 ### Validations et limites
 
-Le code a été testé avec **HA 2026.11.1 / Python 3.14.10** sur données
-synthétiques dans un banc isolé : chargement et cycle de vie, absence de
-commandes observée, reprise du stockage, import Recorder, exports HTTP et
-téléchargement CSV dans Chromium. **V0.1-C est partielle** : ce banc ne valide
-ni l’image officielle Home Assistant Container, ni le parcours complet dans
-l’interface HA, ni l’installation via le Marketplace. Les validateurs
-officiels HACS et Hassfest n’ont pas été exécutés. Aucune compatibilité
-constructeur, économie d’énergie ou durée minimale de rétention n’est garantie.
+Version de référence : **HA 2026.11.1 / Python 3.14.10**, sur banc isolé
+avec des données synthétiques. La compatibilité HA 2026.11.3 et Container,
+les écrans navigateur FR/EN, l’installation via le Marketplace de bout en
+bout, les contrôles officiels HACS/Hassfest et les équipements réels restent
+non validés. Les icônes sont fournies dans l’intégration. Aucun gain d’énergie
+ni durée minimale de rétention ne sont garantis ; les objectifs de 48 h
+brutes et 90 jours optimisés restent soumis à la capacité. Aucun import
+partiel ni état d’avancement Recorder ne prouve une couverture continue.
 
 ### Installation depuis une source personnalisée
 
@@ -57,29 +73,47 @@ Ne pas modifier les thermostats ou automatisations existants.
    d’installer. Sans release GitHub, le Marketplace installe depuis la branche
    par défaut et peut afficher un hash ; vérifier soi-même le minimum HA.
    Suivre la réparation de redémarrage si elle apparaît.
-5. Dans **Paramètres → Appareils et services**, ajouter **Smart Inverter
-   Thermostat** si l’assistant ne s’est pas ouvert. Sélectionner les deux
-   sources obligatoires. Laisser l’historique désactivé et ne pas importer
-   Recorder au premier essai.
+5. Dans **Paramètres → Appareils et services → Entrées d’aide**, créer
+   **Smart Inverter Thermostat**. C’est une entrée d’aide (`helper`), pas une
+   entrée de la liste principale Intégrations. Pour gérer une entrée existante,
+   partir de son service dans **Appareils**, ou ouvrir
+   `/config/integrations/integration/smart_inverter_thermostat` dans votre HA.
+   Pour un premier essai, laisser l’historique désactivé.
 
 Le dépôt est destiné à l’ajout par lien ; aucune candidature au catalogue
 officiel avant la V1.0. Une première installation sur une instance réelle,
 si elle est autorisée séparément, est un pilote progressif effectué manuellement
 par le responsable, après sauvegarde. Ce guide ne l’autorise pas.
 
-### Arrêt et retour arrière
+### Mise à jour depuis alpha.1 et retour arrière
 
-Désactiver l’entrée pour arrêter l’observation. Avant de retirer l’entrée,
-exporter ou sauvegarder l’historique à conserver ; si son effacement est
-voulu, le confirmer depuis les options **avant** le retrait. Retirer l’entrée
-seule ne supprime pas l’historique. Désinstaller ensuite l’intégration dans le
-Marketplace et redémarrer si HA le demande. Pour revenir à une version
-antérieure, restaurer ensemble le code et les données compatibles depuis la
-sauvegarde ; ne pas faire ouvrir une base plus récente par une ancienne version.
+1. Sur une instance de test, arrêter HA proprement avant la copie hors ligne.
+   Constituer une sauvegarde cohérente d’alpha.1 : conserver le dossier de code
+   `custom_components/smart_inverter_thermostat/` et la configuration HA,
+   **y compris** les fichiers cachés de `.storage` (entrées et registres) et
+   tout `.storage/smart_inverter_thermostat/` (bases SIT et éventuels fichiers
+   SQLite associés). Vérifier le contenu et la restaurabilité de la sauvegarde ;
+   conserver sa clé de déchiffrement s’il y en a une. Un export JSON/CSV ne
+   remplace pas cette sauvegarde. Ne pas copier une base active.
+2. Mettre à jour **le même domaine** vers `0.1.0-alpha.2`, sans désinstaller ni
+   recréer l’entrée, puis redémarrer HA. Le délai global enregistré est recopié
+   dans les délais indépendants des sources configurées. Vérifier l’entrée,
+   ses sources, l’historique activé, le résumé Recorder et un export avant
+   d’ajouter un chauffage ou de modifier les réglages.
+3. En cas de retour arrière, arrêter HA. Conserver séparément, si nécessaire,
+   la copie ou les exports alpha.2 ; les nouvelles écritures et réglages
+   ne feront pas partie de l’état restauré. Restaurer **ensemble depuis le même
+   point alpha.1** le code, la configuration et les registres HA, ainsi que
+   le répertoire SQLite de SIT. Remplacer les jeux de fichiers, ne pas fusionner
+   avec l’état alpha.2 ni laisser de fichier SQLite associé plus récent.
+   Redémarrer puis vérifier l’entrée, les sources et l’historique restaurés.
+   Une restauration HA complète remet aussi ses autres réglages au point
+   choisi. Ne pas purger Recorder ni tenter d’ouvrir l’état alpha.2 sous
+   alpha.1 : la rétrogradation sur place n’est pas garantie.
 
 ## English
 
-**`0.1.0-alpha.1` — experimental and strictly passive.** Despite the name, this
+**`0.1.0-alpha.2` — experimental and strictly passive.** Despite the name, this
 version observes your inverter air-to-air heat pump; it does not control it.
 It does not regulate, learn, or send equipment commands, even on failure or
 removal. It reads Home Assistant (HA) states and exposes its own sensors and
@@ -91,24 +125,37 @@ production instance.
 - English and French setup and reconfiguration: a native heat pump `climate`
   entity and an independent room temperature sensor. Electrical power,
   outdoor temperature, and a desired-temperature reference are optional.
-- Reported mode, activity, observed setpoint, temperatures, and source quality.
-  An HA report does not prove a fresh physical measurement. Electrical power
-  is not heat output and does not establish compressor activity.
+- Reported mode, activity, observed setpoint, temperatures, and diagnostics.
+  Report age is configurable per source. HA report age does not prove the
+  age of a physical measurement or establish failure when reports stop.
+- Optional supplementary heaters in the current zone: configured state, mode,
+  activity, local temperature or electrical power. No automatic detection or
+  heat output estimate. A heater probe is not a room reference, and electrical
+  power does not establish heat output or compressor activity.
+- Native fan, generic swing and horizontal swing modes and mode lists when
+  declared in HA. No confirmed speed, airflow or physical louver position.
+  Generic swing does not necessarily mean vertical swing.
 - Opt-in local SQLite history: raw observations and aggregates, configurable
   retention subject to capacity, partial read-only Recorder import, and
   paginated local CSV/JSON exports. Pseudonymized exports are not anonymous.
   Do not share signed links or raw diagnostics. HA Recorder may store SIT
   sensor states according to its configuration even with SIT history off.
+- Admin options for naming, freshness, heaters, retention, import summary and
+  separate maintenance. Five-minute heat pump aggregates and hourly
+  supplementary heater temperature/power aggregates. Fan and swing settings
+  are categorical, with no aggregates. Neither they nor supplementary
+  heaters are backfilled from Recorder. Do not add raw, aggregate and
+  transition records together. Humidity is not used.
 
 ### Validation and limitations
 
-The code was tested on **HA 2026.11.1 / Python 3.14.10** with synthetic data
-in an isolated test bench: loading and lifecycle, observed absence of commands,
-storage recovery, Recorder import, HTTP exports, and CSV download in Chromium.
-**V0.1-C is only partially validated.** The official Home Assistant Container
-image, the complete HA frontend flow, and installation via the Marketplace
-were not validated. The official HACS and Hassfest checks have not been run.
-No equipment compatibility, energy savings, or minimum retention is guaranteed.
+Reference: **HA 2026.11.1 / Python 3.14.10**, on an isolated synthetic
+test bench. HA 2026.11.3, the Container image, FR/EN browser screens,
+end-to-end Marketplace installation, official HACS/Hassfest checks, and real
+equipment remain unvalidated. The integration ships its icons. No energy
+savings or minimum retention are guaranteed: 48 raw hours and 90 optimized
+days are targets subject to capacity. Partial Recorder imports and their
+progress do not prove continuous coverage.
 
 ### Install from a custom repository
 
@@ -128,21 +175,38 @@ automations unchanged.
    installing. Without a GitHub release, the Marketplace installs from the
    default branch and may show a commit hash; check the HA minimum yourself.
    Follow the restart repair if shown.
-5. If the setup flow does not open, go to **Settings → Devices & services**
-   and add **Smart Inverter Thermostat**. Select the two required sources.
-   Start with history off and do not import Recorder data.
+5. Go to **Settings → Devices & services → Helpers** and create
+   **Smart Inverter Thermostat**. It is a `helper`, not listed on the main
+   Integrations dashboard. Manage existing entries from the SIT service under
+   **Devices** or open `/config/integrations/integration/smart_inverter_thermostat`
+   in your HA. Leave history off on a first trial.
 
 The repository is meant to be added from a link. No submission to the official
 catalog before V1.0. Any first installation on a real instance is a gradual
 pilot, performed manually by the maintainer after a backup and separate
 approval. This guide does not authorize it.
 
-### Stop and roll back
+### Update from alpha.1 and roll back
 
-Disable the integration entry to stop observation. Before removing the entry,
-export or back up any history you want to keep. To erase it, use the confirmed
-history deletion in the integration options **before** removing the entry.
-Removing the entry alone does not erase history. Then uninstall the
-integration from the Marketplace and restart if HA asks you to. To roll back,
-restore the matching integration files and data from the backup together; do
-not open a newer database with older code.
+1. On a test instance, shut down HA cleanly before making an offline copy.
+   Keep a consistent alpha.1 backup: the integration code directory
+   `custom_components/smart_inverter_thermostat/` and HA configuration,
+   **including** hidden `.storage` files (entries and registries) and all of
+   `.storage/smart_inverter_thermostat/` (SIT databases and any SQLite sidecar
+   files). Verify the backup contents and that it can be restored; keep its
+   decryption key if applicable. JSON/CSV exports are not a substitute. Do not
+   copy a live database.
+2. Update **the same domain** to `0.1.0-alpha.2`, without uninstalling it or
+   recreating the entry, then restart HA. The saved global age limit is copied
+   into the independent limits for configured sources. Check the entry,
+   sources, enabled history, Recorder summary and an export before adding
+   heaters or changing settings.
+3. To roll back, stop HA. Archive a separate alpha.2 copy or export if needed;
+   new writes and settings will not be in the restored state. Restore the
+   code, HA configuration and registries, and SIT's SQLite directory
+   **together from the same alpha.1 recovery point**. Replace the file sets;
+   do not merge them with alpha.2 or leave newer SQLite sidecar files. Restart
+   and check the restored entry, sources and history. A full HA restore also
+   reverts unrelated HA settings to that recovery point. Do not purge Recorder
+   or attempt to open alpha.2 state with alpha.1: in-place downgrade is not
+   guaranteed.
