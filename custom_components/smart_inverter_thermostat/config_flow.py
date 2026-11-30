@@ -1,5 +1,7 @@
 """Native configuration and reconfiguration of a passive observer."""
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
@@ -10,7 +12,7 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.const import ATTR_FRIENDLY_NAME
-from homeassistant.core import callback
+from homeassistant.core import callback, valid_entity_id
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 from homeassistant.util import dt as dt_util
@@ -38,6 +40,16 @@ from .options_summary import async_summary_text, import_summary, storage_summary
 
 INSTANCE_NAME = "instance_name"
 MAX_INSTANCE_NAME = 100
+REMOVE_MISSING_OPTIONAL = "remove_missing_optional_sources"
+CONFIRM_SOURCE_CHANGES = "confirm_source_changes"
+OPTIONAL_SOURCES = (CONF_POWER, CONF_OUTDOOR, CONF_REFERENCE)
+
+
+@dataclass(frozen=True, slots=True)
+class ReconfigureDraft:
+    submitted: dict[str, Any]
+    sources: dict[str, str]
+    references: dict[str, str]
 
 
 def reserved_heater_entities(hass, entry, exclude=None):
@@ -65,7 +77,7 @@ def _default_instance_name(hass, climate_id):
 
 
 def configuration_schema(
-    defaults: dict[str, Any], *, new_entry: bool
+    defaults: dict[str, Any], *, new_entry: bool, missing_optional: bool = False
 ) -> probatio.Schema:
     """Use entity selectors; validation remains server-side."""
     fields = {}
@@ -92,6 +104,8 @@ def configuration_schema(
                 description={"suggested_value": defaults.get(INSTANCE_NAME, "")},
             )
         ] = selector.TextSelector()
+    elif missing_optional:
+        fields[probatio.Optional(REMOVE_MISSING_OPTIONAL)] = bool
     return probatio.Schema(fields)
 
 
@@ -117,6 +131,12 @@ class SITConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
     MINOR_VERSION = 2
+    _reconfigure_data: Mapping[str, Any]
+    _initial_references: dict[str, str]
+    _suggested_sources: dict[str, tuple[str, str]]
+    _initial_source_choices: dict[str, tuple[str, str]]
+    _optional_omissions_to_keep: dict[str, str]
+    _pending_reconfigure: ReconfigureDraft | None = None
 
     @staticmethod
     @callback
@@ -135,15 +155,70 @@ class SITConfigFlow(ConfigFlow, domain=DOMAIN):
         """Replace selected sources, preserving topology/entity identifiers."""
         return await self._async_configure("reconfigure", user_input)
 
+    async def async_step_confirm_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Accept a separate affirmative action on the displayed selection."""
+        draft = self._pending_reconfigure
+        assert draft is not None
+        if user_input is None:
+            assert self.cur_step is not None
+            return self.cur_step
+        if not user_input[CONFIRM_SOURCE_CHANGES]:
+            return self.async_abort(reason="reconfigure_cancelled")
+        return await self._async_configure("reconfigure", draft.submitted)
+
     async def _async_configure(
         self, step: str, user_input: dict[str, Any] | None
     ) -> ConfigFlowResult:
         """Validate all fields and reject cross-entry ownership conflicts."""
         entry = self._get_reconfigure_entry() if step == "reconfigure" else None
+        if entry and user_input is None and self.cur_step is not None:
+            # A GET for the current form must not replace the evidence bound
+            # to the flow ID while a client can still submit the old form.
+            return self.cur_step
         errors = {}
+        defaults = user_input
         if user_input is not None:
+            if entry and self._reconfigure_base_changed(entry):
+                return self.async_abort(reason="reconfigure_stale")
             errors = validate_sources(self.hass, user_input)
             sources = resolve_sources(self.hass, user_input)
+            data = stable_sources(self.hass, sources)
+            if entry:
+                if any(
+                    sources.get(key) == name
+                    and (
+                        data.get(key) != reference
+                        or errors.get(key) == "entity_missing"
+                    )
+                    for choices in (
+                        self._initial_source_choices,
+                        self._suggested_sources,
+                    )
+                    for key, (name, reference) in choices.items()
+                ):
+                    # Never return a form that drops the only witness for a
+                    # selection already known to be missing or ambiguous.
+                    return self.async_abort(reason="reconfigure_stale")
+                if not user_input.get(REMOVE_MISSING_OPTIONAL):
+                    registry = er.async_get(self.hass)
+                    for key, reference in self._optional_omissions_to_keep.items():
+                        if key in data:
+                            continue
+                        if reference in data.values():
+                            errors[key] = "duplicate_source"
+                        elif valid_entity_id(reference) and registry.async_get(
+                            reference
+                        ):
+                            # Preserving an unpinned name must not adopt a new owner.
+                            return self.async_abort(reason="reconfigure_stale")
+                        data[key] = reference
+                defaults = dict(data)
+                if (draft := self._pending_reconfigure) is not None and (
+                    sources != draft.sources or data != draft.references
+                ):
+                    return self.async_abort(reason="reconfigure_stale")
             name = user_input.get(INSTANCE_NAME, "").strip() if entry is None else ""
             if len(name) > MAX_INSTANCE_NAME:
                 errors[INSTANCE_NAME] = "invalid_instance_name"
@@ -155,23 +230,17 @@ class SITConfigFlow(ConfigFlow, domain=DOMAIN):
                 if entry and other.entry_id == entry.entry_id:
                     continue
                 existing = resolve_sources(self.hass, other.data)
-                if sources[CONF_CLIMATE] == existing.get(CONF_CLIMATE):
+                if sources.get(CONF_CLIMATE) == existing.get(CONF_CLIMATE):
                     errors[CONF_CLIMATE] = "already_configured"
                 if sources.get(CONF_POWER) and sources[CONF_POWER] == existing.get(
                     CONF_POWER
                 ):
                     errors[CONF_POWER] = "meter_in_use"
             if not errors:
-                data = stable_sources(
-                    self.hass,
-                    {
-                        key: user_input[key]
-                        for key in SOURCE_FIELDS
-                        if user_input.get(key)
-                    },
-                )
                 unique_id = data[CONF_CLIMATE]
                 await self.async_set_unique_id(unique_id)
+                if entry and self._reconfigure_base_changed(entry):
+                    return self.async_abort(reason="reconfigure_stale")
                 if data.get(CONF_POWER) and meter_conflicts(
                     self.hass,
                     {
@@ -182,31 +251,127 @@ class SITConfigFlow(ConfigFlow, domain=DOMAIN):
                     },
                     configuring=True,
                 ):
-                    return self.async_show_form(
-                        step_id=step,
-                        data_schema=configuration_schema(
-                            user_input, new_entry=entry is None
-                        ),
-                        errors={CONF_POWER: "meter_in_use"},
+                    errors[CONF_POWER] = "meter_in_use"
+                elif entry:
+                    if self._pending_reconfigure is None:
+                        replacements = {
+                            key: name
+                            for key, name in sources.items()
+                            if data[key] != self._initial_references.get(key)
+                        }
+                        if replacements:
+                            return self._show_source_confirmation(
+                                user_input, sources, data, replacements
+                            )
+                    if entry.update_listeners:
+                        return self.async_update_and_abort(
+                            entry, unique_id=unique_id, data=data
+                        )
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        unique_id=unique_id,
+                        data=data,
+                        reload_even_if_entry_is_unchanged=False,
                     )
-                if entry:
-                    update = (
-                        self.async_update_and_abort
-                        if entry.update_listeners
-                        else self.async_update_reload_and_abort
+                else:
+                    self._abort_if_unique_id_configured()
+                    title = name or _default_instance_name(
+                        self.hass, sources[CONF_CLIMATE]
                     )
-                    return update(entry, unique_id=unique_id, data=data)
-                self._abort_if_unique_id_configured()
-                title = name or _default_instance_name(self.hass, sources[CONF_CLIMATE])
-                return self.async_create_entry(title=title, data=data)
-        defaults = dict(entry.data) if entry else {}
-        if user_input is not None:
-            defaults = user_input
+                    return self.async_create_entry(title=title, data=data)
+        if entry:
+            if self._pending_reconfigure is not None:
+                return self.async_abort(reason="reconfigure_stale")
+            configured = self._reconfigure_references(entry)
+            defaults = self._reconfigure_suggestions(
+                configured if defaults is None else defaults, errors
+            )
+            if self.cur_step is None:
+                # Retain only the original and current form, not an unbounded
+                # list of retries. Only a distinct confirmation can add a source.
+                self._reconfigure_data = entry.data
+                self._initial_references = configured
+                self._initial_source_choices = self._suggested_sources.copy()
+                self._optional_omissions_to_keep = {}
+            registry = er.async_get(self.hass)
+            for key in OPTIONAL_SOURCES:
+                if (
+                    key not in defaults
+                    and (reference := configured.get(key))
+                    and self._source_suggestion(registry, reference)[0] is None
+                ):
+                    # Keep the meaning of an omitted field for every form
+                    # served under this flow ID, even after its UUID returns.
+                    self._optional_omissions_to_keep[key] = reference
+                    errors.setdefault(key, "entity_missing")
         return self.async_show_form(
             step_id=step,
-            data_schema=configuration_schema(defaults, new_entry=entry is None),
+            data_schema=configuration_schema(
+                defaults or {},
+                new_entry=entry is None,
+                missing_optional=bool(entry and self._optional_omissions_to_keep),
+            ),
             errors=errors,
         )
+
+    def _reconfigure_base_changed(self, entry) -> bool:
+        return (
+            entry.data is not self._reconfigure_data
+            or self._reconfigure_references(entry) != self._initial_references
+        )
+
+    def _show_source_confirmation(self, user_input, sources, data, replacements):
+        self._pending_reconfigure = ReconfigureDraft(dict(user_input), sources, data)
+        return self.async_show_form(
+            step_id="confirm_reconfigure",
+            # The HA BooleanSelector coerces strings such as "false" to True.
+            data_schema=probatio.Schema(
+                {probatio.Required(CONFIRM_SOURCE_CHANGES): bool}
+            ),
+            description_placeholders={
+                key: replacements.get(key, "—") for key in SOURCE_FIELDS
+            },
+        )
+
+    @staticmethod
+    def _reconfigure_references(entry) -> dict[str, str]:
+        """Keep a legacy name's existing pin rather than following its new owner."""
+        references = {
+            key: entry.data[key] for key in SOURCE_FIELDS if entry.data.get(key)
+        }
+        try:
+            runtime = entry.runtime_data
+        except AttributeError:
+            return references
+        return {
+            key: runtime.configured_source_reference(key, reference)
+            for key, reference in references.items()
+        }
+
+    def _source_suggestion(self, registry, reference) -> tuple[str | None, str]:
+        if valid_entity_id(reference):
+            if registry.async_get(reference):
+                # No UUID was proved for this reference. Do not suggest the
+                # current owner, including when redisplaying a stale submission.
+                return None, "source_selection_changed"
+            name = reference if self.hass.states.get(reference) else None
+        else:
+            name = er.async_resolve_entity_id(registry, reference)
+        return name, "entity_missing"
+
+    def _reconfigure_suggestions(self, data, errors) -> dict[str, str]:
+        """Show current HA names, remembering the identity behind each suggestion."""
+        registry = er.async_get(self.hass)
+        self._suggested_sources = {}
+        for key in SOURCE_FIELDS:
+            if not (reference := data.get(key)):
+                continue
+            entity_id, error = self._source_suggestion(registry, reference)
+            if entity_id is not None:
+                self._suggested_sources[key] = (entity_id, reference)
+            else:
+                errors.setdefault(key, error)
+        return {key: name for key, (name, _) in self._suggested_sources.items()}
 
 
 class HistoryOptionsFlow(OptionsFlow):

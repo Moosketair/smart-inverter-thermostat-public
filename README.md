@@ -6,7 +6,7 @@
 
 ## Français
 
-**`0.1.0-alpha.2` — version expérimentale, exclusivement passive.** Malgré son
+**`0.1.0-alpha.3` — version expérimentale, exclusivement passive.** Malgré son
 nom, cette version observe votre PAC air/air inverter ; elle ne la pilote pas.
 Elle ne régule pas, n'apprend pas et n'envoie aucune commande aux équipements,
 même en cas de panne ou lors du retrait. Elle lit les états Home Assistant (HA)
@@ -85,6 +85,16 @@ officiel avant la V1.0. Une première installation sur une instance réelle,
 si elle est autorisée séparément, est un pilote progressif effectué manuellement
 par le responsable, après sauvegarde. Ce guide ne l’autorise pas.
 
+### Mise à jour depuis alpha.2
+
+Arrêter HA et sauvegarder ensemble le code, la configuration et les registres
+HA, ainsi que le répertoire de stockage SIT, selon les précautions ci-dessous.
+Mettre à jour le même domaine vers `0.1.0-alpha.3`, sans recréer l’entrée.
+Après redémarrage, attendre de nouveaux rapports pertinents, puis vérifier les
+sources et l’historique. Aucun schéma historique ne change. Pour revenir à
+alpha.2, restaurer ensemble ces mêmes fichiers depuis la sauvegarde à froid
+alpha.2, sans fusion avec l’état alpha.3. Ne pas purger Recorder.
+
 ### Mise à jour depuis alpha.1 et retour arrière
 
 1. Sur une instance de test, arrêter HA proprement avant la copie hors ligne.
@@ -113,7 +123,7 @@ par le responsable, après sauvegarde. Ce guide ne l’autorise pas.
 
 ## English
 
-**`0.1.0-alpha.2` — experimental and strictly passive.** Despite the name, this
+**`0.1.0-alpha.3` — experimental and strictly passive.** Despite the name, this
 version observes your inverter air-to-air heat pump; it does not control it.
 It does not regulate, learn, or send equipment commands, even on failure or
 removal. It reads Home Assistant (HA) states and exposes its own sensors and
@@ -185,6 +195,15 @@ The repository is meant to be added from a link. No submission to the official
 catalog before V1.0. Any first installation on a real instance is a gradual
 pilot, performed manually by the maintainer after a backup and separate
 approval. This guide does not authorize it.
+
+### Update from alpha.2
+
+Stop HA and back up the code, HA configuration and registries, and SIT storage
+together, following the precautions below. Update the same domain to
+`0.1.0-alpha.3` without recreating the entry. After restarting, wait for
+relevant new reports, then check sources and history. The history schema is
+unchanged. To return to alpha.2, restore these files together from the cold
+alpha.2 backup rather than merging with alpha.3 files. Do not purge Recorder.
 
 ### Update from alpha.1 and roll back
 

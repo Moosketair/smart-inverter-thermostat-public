@@ -18,18 +18,26 @@
       "reconfigure": {
         "title": "Reconfigurer l’observation passive",
         "description": "Remplacez les sources sans changer les identifiants de l’observateur. Videz les champs facultatifs pour les retirer. Aucune commande aux équipements.",
+        "data_description": {"remove_missing_optional_sources": "Si une source facultative était absente pendant l’ouverture du formulaire, laisser son champ vide conserve la source enregistrée, même après son retour. Activez cette option pour la retirer si son champ est vide."},
         "data": {
           "climate_entity": "PAC native",
           "room_temperature_entity": "Température ambiante indépendante",
           "group_power_entity": "Puissance électrique du groupe extérieur (facultatif)",
           "outdoor_temperature_entity": "Température extérieure (facultatif)",
-          "reference_entity": "Température souhaitée par l’utilisateur (facultatif, distincte de la consigne PAC observée)"
+          "reference_entity": "Température souhaitée par l’utilisateur (facultatif, distincte de la consigne PAC observée)",
+          "remove_missing_optional_sources": "Retirer les sources facultatives précédemment absentes et non sélectionnées"
         }
+      },
+      "confirm_reconfigure": {
+        "title": "Confirmer les nouvelles sources d’observation",
+        "description": "Confirmez que vous souhaitez observer ces nouvelles sources (— signifie aucune nouvelle source pour ce rôle) :\n\n- PAC : `{climate_entity}`\n- Température ambiante : `{room_temperature_entity}`\n- Puissance électrique : `{group_power_entity}`\n- Température extérieure : `{outdoor_temperature_entity}`\n- Température souhaitée : `{reference_entity}`",
+        "data": {"confirm_source_changes": "Confirmer ces nouvelles sources"}
       }
     },
     "error": {
       "invalid_capabilities": "Le masque des capacités climate est invalide.",
       "entity_missing": "L’entité est absente.",
+      "source_selection_changed": "L’entité actuelle ne correspond pas à une source enregistrée vérifiable. Sélectionnez explicitement une source.",
       "entity_unavailable": "L’entité doit être disponible pour la validation initiale.",
       "invalid_domain": "Ce type d’entité n’est pas pris en charge.",
       "invalid_unit": "Une unité explicite et compatible est nécessaire.",
@@ -43,7 +51,9 @@
       "invalid_instance_name": "Utilisez au plus 100 caractères."
     },
     "abort": {
-      "already_configured": "Cette PAC est déjà observée."
+      "already_configured": "Cette PAC est déjà observée.",
+      "reconfigure_stale": "La configuration ou une sélection a changé pendant que ce formulaire était ouvert. Rouvrez « Reconfigurer » et vérifiez vos sélections.",
+      "reconfigure_cancelled": "Les changements de sources n’ont pas été enregistrés."
     }
   },
   "options": {

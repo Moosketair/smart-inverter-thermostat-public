@@ -1,13 +1,18 @@
 {
   "domain": "smart_inverter_thermostat",
   "name": "Smart Inverter Thermostat",
-  "after_dependencies": ["http", "recorder"],
-  "codeowners": ["@Moosketair"],
+  "after_dependencies": [
+    "http",
+    "recorder"
+  ],
+  "codeowners": [
+    "@Moosketair"
+  ],
   "config_flow": true,
   "documentation": "https://github.com/Moosketair/smart-inverter-thermostat-public",
   "integration_type": "helper",
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/Moosketair/smart-inverter-thermostat-public/issues",
   "requirements": [],
-  "version": "0.1.0-alpha.2"
+  "version": "0.1.0-alpha.3"
 }

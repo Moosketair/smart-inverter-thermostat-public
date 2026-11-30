@@ -30,6 +30,14 @@ from .const import (
     DOMAIN,
 )
 from .delivery_guard import DeliveryGuard
+from .event_budget import (
+    MAX_CACHE_BYTES,
+    MAX_EVENT_BYTES,
+    MAX_EVENT_NODES,
+    REJECTION_REASONS,
+    admission_weight,
+    delivery_key,
+)
 from .ha_adapter import (
     ROLE_FIELDS,
     capabilities,
@@ -108,6 +116,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         self._identity_epochs = {}
         self._heater_cache_floor = {}
         self._history_events = OrderedDict()
+        self._event_rejections = dict.fromkeys(REJECTION_REASONS, 0)
         self._heater_events = OrderedDict()
         self._history_event_sizes = {}
         self._history_cache_bytes = 0
@@ -295,11 +304,15 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         """Whether the observer is running (not device availability)."""
         return self._active
 
+    def configured_source_reference(self, field: str, stored: str) -> str:
+        """Return the live pin only if this runtime still observes that setting."""
+        if self.active and self._configuration[0].get(field) == stored:
+            return self._source_references[field]
+        return stored
+
     @property
     def event_cache_statistics(self):
         """Runtime recognition only; admission is independent of persistence."""
-        from .event_budget import MAX_CACHE_BYTES, MAX_EVENT_BYTES, MAX_EVENT_NODES
-
         return {
             "retained_events": len(self._history_events),
             "retained_heater_events": len(self._heater_events),
@@ -314,6 +327,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             "admission_rejections": self.history.status.get(
                 "event_cache_rejections", 0
             ),
+            "admission_rejections_by_reason": dict(self._event_rejections),
             "capacity_evictions": self.history.status.get("event_cache_evictions", 0),
             "recognized_deliveries": self.history.status.get("event_cache_hits", 0),
             "recognized_events_retired": self.history.status.get(
@@ -354,7 +368,8 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         now = dt_util.utcnow()
         states = self._read_states(now)
         history = self.history
-        recognized = history and event in self._history_events
+        receipt = delivery_key(event) if history else None
+        recognized = receipt in self._history_events
         if history is None or history.closed:
             if not recognized:
                 self._event_samples(event, states, now)
@@ -364,28 +379,26 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         # current binding or clock. Even an initially unprocessable delivery
         # must not gain evidence on replay. The cache is runtime-local/bounded.
         if recognized:
-            from .event_budget import retained_size
-
             history.status["event_cache_hits"] = (
                 history.status.get("event_cache_hits", 0) + 1
             )
-            size = retained_size(event)
+            size, _ = admission_weight(event)
             if size is None:
-                self._history_events.pop(event)
-                self._heater_events.pop(event, None)
-                self._history_cache_bytes -= self._history_event_sizes.pop(event)
+                self._history_events.pop(receipt)
+                self._heater_events.pop(receipt, None)
+                self._history_cache_bytes -= self._history_event_sizes.pop(receipt)
                 history.status["event_cache_recheck_retirements"] = (
                     history.status.get("event_cache_recheck_retirements", 0) + 1
                 )
                 self.delivery_guard.retire()
-                history.status["event_cache_accounted_bytes"] = (
-                    self._history_cache_bytes
-                )
+            else:
+                self._history_cache_bytes += size - self._history_event_sizes[receipt]
+                self._history_event_sizes[receipt] = size
+            history.status["event_cache_accounted_bytes"] = self._history_cache_bytes
             current = self._current_samples(states, now)
             self._ingest_event_snapshot(current)
             self._publish(current, now)
             return
-        from .event_budget import MAX_CACHE_BYTES, retained_size
         from .history import digest, direct_times_valid
 
         occurrence = digest([self.history.session, self.history.next_occurrence()])
@@ -395,7 +408,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         airflow_preexcluded = self.delivery_guard.excludes(
             CONF_CLIMATE, event.time_fired
         )
-        size = retained_size(event)
+        size, rejection = admission_weight(event)
         if size is not None:
             heater_event = any(self.sources[key] == entity_id for key in self.heaters)
             # Make room among *previous* deliveries. Retirement cannot exclude
@@ -418,12 +431,13 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                     history.status.get("event_cache_evictions", 0) + 1
                 )
                 self.delivery_guard.retire()
-            self._history_events[event] = occurrence
-            self._history_event_sizes[event] = size
+            self._history_events[receipt] = occurrence
+            self._history_event_sizes[receipt] = size
             self._history_cache_bytes += size
             if heater_event:
-                self._heater_events[event] = None
+                self._heater_events[receipt] = None
         else:
+            self._event_rejections[rejection] += 1
             self.history.status["event_cache_rejections"] = (
                 self.history.status.get("event_cache_rejections", 0) + 1
             )

@@ -18,18 +18,26 @@
       "reconfigure": {
         "title": "Reconfigure passive observation",
         "description": "Replace sources without changing observer identifiers. Clear optional fields to remove them. No equipment commands.",
+        "data_description": {"remove_missing_optional_sources": "If an optional source was missing while this form was open, leaving its field blank keeps the saved source, even after it returns. Enable this to remove it if its field is blank."},
         "data": {
           "climate_entity": "Native heat pump",
           "room_temperature_entity": "Independent room temperature",
           "group_power_entity": "Outdoor group electrical power (optional)",
           "outdoor_temperature_entity": "Outdoor temperature (optional)",
-          "reference_entity": "Desired user temperature (optional, independent of the observed heat pump setpoint)"
+          "reference_entity": "Desired user temperature (optional, independent of the observed heat pump setpoint)",
+          "remove_missing_optional_sources": "Remove unselected optional sources that were missing"
         }
+      },
+      "confirm_reconfigure": {
+        "title": "Confirm new observation sources",
+        "description": "Confirm that you want to observe these new sources (— means no new source for that role):\n\n- Heat pump: `{climate_entity}`\n- Room: `{room_temperature_entity}`\n- Electrical power: `{group_power_entity}`\n- Outdoor temperature: `{outdoor_temperature_entity}`\n- Desired temperature: `{reference_entity}`",
+        "data": {"confirm_source_changes": "Confirm these new sources"}
       }
     },
     "error": {
       "invalid_capabilities": "The climate capability mask is invalid.",
       "entity_missing": "Entity is missing.",
+      "source_selection_changed": "The current entity could not be matched to the saved source. Select a source explicitly.",
       "entity_unavailable": "Entity must be available for initial validation.",
       "invalid_domain": "Unsupported entity type.",
       "invalid_unit": "An explicit compatible unit is required.",
@@ -43,7 +51,9 @@
       "invalid_instance_name": "Use at most 100 characters."
     },
     "abort": {
-      "already_configured": "This heat pump is already observed."
+      "already_configured": "This heat pump is already observed.",
+      "reconfigure_stale": "The configuration or an entity selection changed while this form was open. Open Reconfigure again and check your selections.",
+      "reconfigure_cancelled": "The source changes were not saved."
     }
   },
   "options": {

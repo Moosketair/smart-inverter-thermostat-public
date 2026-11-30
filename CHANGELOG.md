@@ -1,5 +1,42 @@
 # Changelog / Journal des changements
 
+## 0.1.0-alpha.3
+
+### Français
+
+- Les événements Home Assistant sérialisés par WebSocket peuvent de nouveau
+  être reconnus. Les nouveaux rapports pertinents rétablissent la disponibilité
+  sans assouplir la fraîcheur ni requalifier les observations historiques.
+  Les diagnostics distinguent les refus par type, taille et complexité.
+  Les 13 250 refus signalés lors du pilote ne sont ni tous attribuables à une
+  même cause, ni un décompte de données perdues.
+- « Reconfigurer » affiche les noms d’entité actuels et conserve les références
+  stables. Tout ajout ou remplacement demande une confirmation distincte.
+  Une sélection ambiguë impose de rouvrir le formulaire ; un ancien envoi
+  ne vaut pas sélection d’un homonyme ni retrait d’une source rétablie.
+- Mise à jour depuis alpha.2 testée sur données synthétiques : HA 2026.11.1 /
+  Python 3.14.10, deux processus confinés, sans Recorder ni équipement.
+  Pas de nouvel essai Container 2026.11.3, navigateur ou pilote réel.
+  Préversion passive, sans apprentissage ni commande. Voir les consignes de
+  sauvegarde et de retour arrière dans le [README](README.md).
+
+### English
+
+- Home Assistant events serialized by WebSocket can now be recognized.
+  Relevant new reports restore availability without relaxing freshness or
+  reclassifying historical observations. Diagnostics distinguish type, size,
+  and complexity rejections. The 13,250 pilot rejections cannot all be
+  attributed to the same cause and are not a count of lost data.
+- Reconfigure shows current entity IDs while retaining stable references.
+  Adding or replacing a source requires a separate confirmation. Ambiguous
+  selections require reopening the form; replaying an old submission neither
+  selects a different entity under the same name nor removes a restored source.
+- An alpha.2 upgrade was tested with synthetic data in two isolated HA
+  2026.11.1 / Python 3.14.10 processes, without Recorder or equipment.
+  No new Container 2026.11.3, browser or live pilot test. Passive prerelease,
+  no learning or control. See backup and rollback guidance in the
+  [README](README.md).
+
 ## 0.1.0-alpha.2
 
 ### Français
