@@ -33,7 +33,7 @@ from .const import (
 from .ha_adapter import resolve_sources, sample_source, stable_sources, validate_sources
 from .heaters import CONF_HEATERS, HEATER_DOMAINS, MAX_HEATERS, heater_bindings
 from .history import ROLES
-from .history_export import KINDS
+from .history_export import KINDS, PRESET_HOURS, ExportPeriodError, export_period
 from .meter_ownership import meter_conflicts
 from .observation import SourceIdentity, source_max_ages, valid_max_age
 from .options_summary import async_summary_text, import_summary, storage_summary
@@ -850,77 +850,125 @@ class HistoryOptionsFlow(OptionsFlow):
         coordinator = self._coordinator()
         if coordinator is None or coordinator.history is None:
             return self.async_abort(reason="history_disabled")
+        timezone = self.hass.config.time_zone
+        errors = {}
         if user_input is not None:
             from datetime import timedelta
 
             from homeassistant.components.http.auth import async_sign_path
 
             try:
-                start = dt_util.parse_datetime(user_input.get("start", ""))
-                end = dt_util.parse_datetime(user_input.get("end", ""))
-            except ValueError:
-                return self.async_abort(reason="invalid_export")
+                start, end = export_period(
+                    user_input.get("period"),
+                    user_input.get("start"),
+                    user_input.get("end"),
+                    user_input.get("clock", "local"),
+                    timezone,
+                    dt_util.utcnow(),
+                )
+            except ExportPeriodError as error:
+                errors["base"] = "export_" + str(error)
+            delivery = user_input.get("delivery", "pages")
             format = user_input.get("format", "json")
-
             roles = user_input.get("roles", sorted(ROLES))
             kinds = user_input.get("kinds", sorted(KINDS))
             if (
-                start is None
-                or end is None
-                or start.utcoffset() is None
-                or end.utcoffset() is None
-                or start > end
-                or format not in ("csv", "json")
+                format not in ("csv", "json")
+                or delivery not in ("single_file", "pages")
                 or not isinstance(roles, list)
                 or not roles
+                or not all(isinstance(role, str) for role in roles)
                 or set(roles) - ROLES
                 or not isinstance(kinds, list)
                 or not kinds
+                or not all(isinstance(kind, str) for kind in kinds)
                 or set(kinds) - KINDS
             ):
-                return self.async_abort(reason="invalid_export")
-            # Fixed keys; ISO values contain no arbitrary URL path or filename.
-            try:
-                period_start = dt_util.as_utc(start).isoformat().replace("+00:00", "Z")
-                period_end = dt_util.as_utc(end).isoformat().replace("+00:00", "Z")
-            except OverflowError:
-                return self.async_abort(reason="invalid_export")
-            url = (
-                f"/api/smart_inverter_thermostat/history/{self.config_entry.entry_id}"
-                f"?start={period_start}&end={period_end}&format={format}"
-                f"&anonymize={'true' if user_input.get('anonymize', True) else 'false'}"
-                f"&relative={'true' if user_input.get('relative', True) else 'false'}"
-                f"&roles={','.join(sorted(set(roles)))}"
-                f"&kinds={','.join(sorted(set(kinds)))}"
+                errors["base"] = "export_invalid_filter"
+            if not errors:
+                # Only fixed keys and validated values can enter the signed href.
+                period_start = start.isoformat().replace("+00:00", "Z")
+                period_end = end.isoformat().replace("+00:00", "Z")
+                url = (
+                    f"/api/smart_inverter_thermostat/history/{self.config_entry.entry_id}"
+                    f"?start={period_start}&end={period_end}&format={format}"
+                    f"&anonymize={'true' if user_input.get('anonymize', True) else 'false'}"
+                    f"&relative={'true' if user_input.get('relative', True) else 'false'}"
+                    f"&roles={','.join(sorted(set(roles)))}"
+                    f"&kinds={','.join(sorted(set(kinds)))}"
+                )
+                expiration = timedelta(minutes=2)
+                try:
+                    paged = async_sign_path(self.hass, url, expiration)
+                    if delivery == "single_file":
+                        return self.async_show_form(
+                            step_id="download_file",
+                            description_placeholders={
+                                "download_url": async_sign_path(
+                                    self.hass, url + "&single_file=true", expiration
+                                ),
+                                "paged_url": paged,
+                            },
+                            data_schema=probatio.Schema({}),
+                        )
+                except KeyError:
+                    return self.async_abort(reason="export_auth_required")
+                return self.async_show_form(
+                    step_id="download",
+                    description_placeholders={"download_url": paged},
+                    data_schema=probatio.Schema({}),
+                )
+        values = user_input or {}
+
+        def choices(key, options, suggested):
+            return probatio.Optional(
+                key, description={"suggested_value": values.get(key, suggested)}
+            ), selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=options, translation_key=f"export_{key}"
+                )
             )
-            try:
-                url = async_sign_path(self.hass, url, timedelta(minutes=2))
-            except KeyError:
-                return self.async_abort(reason="export_auth_required")
-            return self.async_show_form(
-                step_id="download",
-                description_placeholders={"download_url": url},
-                data_schema=probatio.Schema({}),
-            )
+
         return self.async_show_form(
             step_id="export",
+            errors=errors,
+            description_placeholders={"time_zone": timezone},
             data_schema=probatio.Schema(
                 {
-                    probatio.Required("start"): selector.TextSelector(),
-                    probatio.Required("end"): selector.TextSelector(),
+                    **dict(
+                        (
+                            choices("period", [*PRESET_HOURS, "custom"], "24h"),
+                            choices("clock", ["local", "utc"], "local"),
+                            choices(
+                                "delivery", ["single_file", "pages"], "single_file"
+                            ),
+                        )
+                    ),
+                    probatio.Optional(
+                        "start",
+                        description={"suggested_value": values["start"]}
+                        if "start" in values
+                        else {},
+                    ): selector.DateTimeSelector(),
+                    probatio.Optional(
+                        "end",
+                        description={"suggested_value": values["end"]}
+                        if "end" in values
+                        else {},
+                    ): selector.DateTimeSelector(),
                     probatio.Required(
-                        "format", default="json"
+                        "format", default=values.get("format", "json")
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(options=["json", "csv"])
                     ),
                     probatio.Required(
-                        "anonymize", default=True
+                        "anonymize", default=values.get("anonymize", True)
                     ): selector.BooleanSelector(),
                     probatio.Required(
-                        "relative", default=True
+                        "relative", default=values.get("relative", True)
                     ): selector.BooleanSelector(),
                     probatio.Optional(
-                        "roles", default=sorted(ROLES)
+                        "roles", default=values.get("roles", sorted(ROLES))
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=[
@@ -942,7 +990,7 @@ class HistoryOptionsFlow(OptionsFlow):
                         )
                     ),
                     probatio.Optional(
-                        "kinds", default=sorted(KINDS)
+                        "kinds", default=values.get("kinds", sorted(KINDS))
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=["raw", "transition", "aggregate"],
@@ -956,6 +1004,8 @@ class HistoryOptionsFlow(OptionsFlow):
 
     async def async_step_download(self, user_input=None):
         return self.async_abort(reason="export_done")
+
+    async_step_download_file = async_step_download
 
     async def async_step_delete_history(self, user_input=None):
         if not await self._admin():

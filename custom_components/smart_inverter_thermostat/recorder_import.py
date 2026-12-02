@@ -14,10 +14,13 @@ from .history import digest, historical, utc
 from .history_store import MAX_BATCH, StorageError, failure_category
 from .import_coverage import (
     CHECKPOINT_VERSION,
+    RECEIPTS,
     CoverageLimit,
+    acknowledge_batch,
     classified_intervals,
     convert_legacy,
     coverage_marker,
+    encode_source_checkpoint,
     mark_interval,
     next_interval,
     validate_coverage,
@@ -239,7 +242,7 @@ class RecorderImport:
                             self.status["reasons"].append("legacy_coverage_requery")
                 # Persist the explicitly qualified partition before any work.
                 async with r.lock:
-                    await r.transaction([], (key, json.dumps(marker)))
+                    await r.transaction([], (key, encode_source_checkpoint(marker)))
                 cutoff = utc(dt_util.utcnow() - timedelta(days=r.store.retention_days))
                 revalidate = (
                     marker["cursor"] < run["end"]
@@ -269,7 +272,9 @@ class RecorderImport:
                                 "expired_until": min(run["end"], cutoff),
                             }
                             async with r.lock:
-                                await r.transaction([], (key, json.dumps(marker)))
+                                await r.transaction(
+                                    [], (key, encode_source_checkpoint(marker))
+                                )
                         break
                     cursor, until = page
                     if self.cancelled or r.closed:
@@ -314,7 +319,13 @@ class RecorderImport:
                         marker, utc(cursor), utc(until), "queried"
                     )
                     async with r.lock:
-                        await r.transaction([], (key, json.dumps(queried_marker)))
+                        await r.transaction(
+                            [], (key, encode_source_checkpoint(queried_marker))
+                        )
+                        # The store may have removed receipts atomically with
+                        # retention. Use its committed view at the next batch.
+                        if RECEIPTS in queried_marker:
+                            queried_marker = json.loads(await r.read_metadata(key))
                     marker = queried_marker
                     self._coverage_status(field, marker, cutoff)
                     if self.cancelled or r.closed:
@@ -432,7 +443,7 @@ class RecorderImport:
                             self.status["state"] = "cancelled"
                             return
                         async with r.lock:
-                            if r.closed:
+                            if self.cancelled or r.closed:
                                 self.status["state"] = "cancelled"
                                 return
                             if self._meter_blocked(field):
@@ -441,10 +452,13 @@ class RecorderImport:
                             repeats = redundant.intersection(
                                 row.observation_id for row in batch
                             )
+                            acknowledged = acknowledge_batch(marker, batch)
                             stats = await r.transaction(
                                 batch,
+                                (key, encode_source_checkpoint(acknowledged)),
                                 **({"redundant_absences": repeats} if repeats else {}),
                             )
+                            marker = acknowledged
                             r.status.update(stats)
                             r.status["last_write"] = utc(dt_util.utcnow())
                         await asyncio.sleep(0)
@@ -459,14 +473,16 @@ class RecorderImport:
                     # retention may allow the missing prefix to be queried.
                     committed_marker.pop("expired_until", None)
                     async with r.lock:
-                        if r.closed:
+                        if self.cancelled or r.closed:
                             self.status["state"] = "cancelled"
                             return
                         # Waiting for the lock or writing a batch may have
                         # changed ownership. Recheck at checkpoint submission.
                         if self._meter_blocked(field):
                             return
-                        await r.transaction([], (key, json.dumps(committed_marker)))
+                        await r.transaction(
+                            [], (key, encode_source_checkpoint(committed_marker))
+                        )
                     marker = committed_marker
                     scan_start = utc(until)
                     self.status.update(
@@ -475,7 +491,7 @@ class RecorderImport:
                     )
                     await asyncio.sleep(0)
             async with r.lock:
-                if r.closed:
+                if self.cancelled or r.closed:
                     self.status["state"] = "cancelled"
                     return
                 complete = True
@@ -495,6 +511,9 @@ class RecorderImport:
                     validate_coverage(marker)
                     self._coverage_status(field, marker, cutoff)
                     complete &= marker["cursor"] == run["end"]
+                if self.cancelled or r.closed:
+                    self.status["state"] = "cancelled"
+                    return
                 run["complete"] = complete
                 stage, field = "finish_run", None
                 await r.transaction([], ("import_run", json.dumps(run)))
@@ -507,9 +526,9 @@ class RecorderImport:
                 if self.status["expired_unknown"]
                 else "expired_uncommitted"
             )
-        except CoverageLimit:
+        except CoverageLimit as error:
             self.status["state"] = "paused_coverage_limit"
-            self.status["reasons"].append("coverage_interval_limit")
+            self.status["reasons"].append(str(error))
         except Exception as error:
             if r.closed:
                 self.status["state"] = "cancelled"

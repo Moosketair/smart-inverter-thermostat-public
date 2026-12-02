@@ -86,6 +86,14 @@ async def async_get_config_entry_diagnostics(
                 "samples": airflow,
             },
             "source_health": coordinator.health_status,
+            "report_activity": {
+                "scope": "current_runtime_callbacks_not_device_messages",
+                "deliveries_by_source_role": dict(coordinator.source_deliveries),
+                "runtime_decisions_by_role": {
+                    role: dict(counts)
+                    for role, counts in coordinator.runtime_reports.items()
+                },
+            },
             "topology": {
                 "splits": 1,
                 "zones": 1,

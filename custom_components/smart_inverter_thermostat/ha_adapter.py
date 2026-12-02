@@ -10,7 +10,7 @@ from homeassistant.const import EntityStateAttribute
 from homeassistant.core import HomeAssistant, State, valid_entity_id
 from homeassistant.helpers import entity_registry as er
 
-from .airflow import AIRFLOW_ROLES, MODE_OPTIONS, mode_options, valid_mode
+from .airflow import AIRFLOW_ROLES, MAX_OPTIONS, MODE_OPTIONS, mode_options, valid_mode
 from .const import (
     CONF_CLIMATE,
     CONF_OUTDOOR,
@@ -54,6 +54,31 @@ _SETTING_FEATURES = {
     "swing_modes": ClimateEntityFeature.SWING_MODE,
     "swing_horizontal_modes": ClimateEntityFeature.SWING_HORIZONTAL_MODE,
 }
+
+
+def delivery_attributes(field, domain):
+    """Allowlist inputs used by the configured field, not provider attributes."""
+    common = {"assumed_state", "restored"}
+    if field == CONF_CLIMATE:
+        return common | {
+            "temperature_unit",
+            "supported_features",
+            *ROLE_ATTRIBUTES.values(),
+            *AIRFLOW_ROLES,
+        }
+    common.add("temperature_unit" if domain == "climate" else "unit_of_measurement")
+    if domain in ("sensor", "binary_sensor"):
+        common.add("device_class")
+    if field == CONF_REFERENCE and domain == "climate":
+        common.add("temperature")
+    if HEATER_FIELDS.get(field) == "heater_mode" and domain in (
+        "select",
+        "input_select",
+    ):
+        common.add("options")
+    if HEATER_FIELDS.get(field) == "heater_activity" and domain == "climate":
+        common.add("hvac_action")
+    return common
 
 
 def role_value(state: State, role: str) -> object:
@@ -317,17 +342,18 @@ def capabilities(state: State | None) -> dict[str, Any]:
     valid_features = features_state == "declared"
     mask = features if valid_features else 0
     modes = attrs.get("hvac_modes")
+    bounded_modes = isinstance(modes, (list, tuple)) and len(modes) <= MAX_OPTIONS
     modes_state = (
         "unknown"
         if modes is None
         else "declared"
-        if isinstance(modes, (list, tuple))
+        if bounded_modes
         and all(isinstance(mode, str) and mode in HVAC_MODES for mode in modes)
         else "invalid"
     )
     modes = (
         sorted({mode for mode in modes if isinstance(mode, str) and mode in HVAC_MODES})
-        if isinstance(modes, (list, tuple))
+        if bounded_modes
         else []
     )
     return {

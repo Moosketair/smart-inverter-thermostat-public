@@ -8,7 +8,8 @@ import io
 import json
 import secrets
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from .airflow import AIRFLOW_ROLES
 from .history import (
@@ -25,6 +26,10 @@ from .history_retention import NUMERIC_ROLES, HistoricalObservation, resolution,
 
 PAGE_LIMIT = 1000
 SESSION_SECONDS = 600
+FILE_PAGE_SIZE = 500
+FILE_PAGE_LIMIT = 16
+FILE_SECONDS = 15
+PRESET_HOURS = {"1h": 1, "24h": 24, "7d": 168, "30d": 720}
 KINDS = frozenset(("raw", "transition", "aggregate"))
 ID_FIELDS = frozenset(
     (
@@ -61,6 +66,66 @@ TIME_FIELDS = frozenset(
 
 class ExportContinuityError(ValueError):
     """The caller must restart explicitly; never claim an exhaustive export."""
+
+
+class ExportLimitError(ValueError):
+    """The selected representation exceeds its explicit resource budget."""
+
+
+class ExportPeriodError(ValueError):
+    """A fixed translation key for an invalid or ambiguous period."""
+
+
+def export_period(selection, start, end, clock, time_zone, now):
+    """Resolve elapsed shortcuts and wall clocks without guessing DST folds."""
+    if isinstance(selection, str) and selection in PRESET_HOURS:
+        return now - timedelta(hours=PRESET_HOURS[selection]), now
+    if selection not in (None, "custom") or clock not in ("local", "utc"):
+        raise ExportPeriodError("invalid_period")
+    if selection is None and start is None and end is None:
+        return now - timedelta(hours=24), now
+    zone = UTC if clock == "utc" else ZoneInfo(time_zone)
+
+    def endpoint(text):
+        if not isinstance(text, str) or not any(sep in text for sep in ("T", " ")):
+            raise ExportPeriodError("invalid_period")
+        try:
+            wall = datetime.fromisoformat(text)
+            if wall.tzinfo is not None:
+                return wall.astimezone(UTC)
+            instants = {
+                instant
+                for fold in (0, 1)
+                if (instant := wall.replace(tzinfo=zone, fold=fold).astimezone(UTC))
+                .astimezone(zone)
+                .replace(tzinfo=None)
+                == wall
+            }
+        except (ValueError, OverflowError) as error:
+            raise ExportPeriodError("invalid_period") from error
+        if not instants:
+            raise ExportPeriodError("nonexistent_time")
+        if len(instants) != 1:
+            raise ExportPeriodError("ambiguous_time")
+        return instants.pop()
+
+    start, end = endpoint(start), endpoint(end)
+    if end < start:
+        raise ExportPeriodError("invalid_period")
+    return start, end
+
+
+class _BoundedOutput:
+    """A CSV-compatible text sink with a hard UTF-8 output limit."""
+
+    def __init__(self):
+        self.buffer = io.BytesIO()
+
+    def write(self, text):
+        chunk = text.encode("utf-8")
+        if self.buffer.tell() + len(chunk) > MAX_EXPORT_BYTES:
+            raise ExportLimitError("export_size_limit")
+        return self.buffer.write(chunk)
 
 
 class ExportSession:
@@ -136,8 +201,7 @@ class ExportSession:
                 result[key] = seconds(value) - seconds(self.start)
         return result
 
-    def encode(self, items, gaps, next_cursor):
-        output = []
+    def records(self, items):
         for kind, row, details in items:
             if kind in ("raw", "transition"):
                 validate_record(row)
@@ -154,10 +218,14 @@ class ExportSession:
                 record.update(record_type=kind, **details)
             else:
                 record = row
-            output.append(self.transform(record))
+            yield self.transform(record)
+
+    def gaps(self, gaps):
         for gap in gaps:
             validate_discontinuity(gap)
-        gaps = [self.transform(gap) for gap in gaps]
+            yield self.transform(gap)
+
+    def metadata(self, next_cursor):
         metadata = self.transform(
             {
                 "start": self.start,
@@ -196,24 +264,55 @@ class ExportSession:
             gap_details_evicted=self.snapshot["gap_details_evicted"],
             privacy="thermal_patterns_may_identify_habits",
         )
+        return metadata
+
+    def encode(self, items, gaps, next_cursor):
+        return self._encode(self.records(items), self.gaps(gaps), next_cursor).decode(
+            "utf-8"
+        )
+
+    def encode_file(self, read_slice):
+        """Walk one frozen snapshot, buffering only output and one SQL page."""
+        deadline = time.monotonic() + FILE_SECONDS
+        first, gaps, cursor = read_slice(self, None, deadline=deadline)
+
+        def all_records():
+            nonlocal first, cursor
+            yield from self.records(first)
+            first = None
+            for _ in range(FILE_PAGE_LIMIT - 1):
+                if cursor is None:
+                    return
+                if time.monotonic() >= deadline:
+                    raise ExportLimitError("export_time_limit")
+                items, _, cursor = read_slice(
+                    self, cursor, include_gaps=False, deadline=deadline
+                )
+                yield from self.records(items)
+            if cursor is not None:
+                raise ExportLimitError("export_row_limit")
+
+        payload = self._encode(all_records(), self.gaps(gaps), None)
+        if time.monotonic() >= deadline:
+            raise ExportLimitError("export_time_limit")
+        return payload
+
+    def _encode(self, records, gaps, next_cursor):
+        metadata = self.metadata(next_cursor)
+        stream = _BoundedOutput()
+
+        def dumps(value):
+            return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
         if self.format == "json":
-            result = json.dumps(
-                {**metadata, "records": output, "discontinuities": gaps},
-                separators=(",", ":"),
-                allow_nan=False,
-            )
+            stream.write(dumps(metadata)[:-1] + ',"records":[')
+            for i, record in enumerate(records):
+                stream.write(("," if i else "") + dumps(record))
+            stream.write('],"discontinuities":[')
+            for i, gap in enumerate(gaps):
+                stream.write(("," if i else "") + dumps(gap))
+            stream.write("]}")
         else:
-            stream = io.StringIO(newline="")
-            # Metadata is a typed row: CSV remains self-describing even when
-            # downloaded without HTTP headers. Nested metadata is bounded JSON.
-            rows = [
-                {
-                    "record_type": "metadata",
-                    "metadata": json.dumps(metadata, separators=(",", ":")),
-                }
-            ]
-            rows.extend(output)
-            rows.extend({"record_type": "discontinuity", **gap} for gap in gaps)
             fields = sorted(
                 (
                     set(HistoricalObservation.__dataclass_fields__)
@@ -252,13 +351,16 @@ class ExportSession:
                     "sealed",
                 }
             )
-            if not with_airflow:
+            if metadata["format_revision"] == 5:
                 fields.remove("setting_support")
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
-            for row in rows:
+            writer.writerow({"record_type": "metadata", "metadata": dumps(metadata)})
+            for row in records:
                 writer.writerow({key: csv_value(value) for key, value in row.items()})
-            result = stream.getvalue()
-        if len(result.encode()) > MAX_EXPORT_BYTES:
-            raise ValueError("export_page_too_large")
-        return result
+            for gap in gaps:
+                writer.writerow(
+                    {"record_type": "discontinuity"}
+                    | {key: csv_value(value) for key, value in gap.items()}
+                )
+        return stream.buffer.getvalue()

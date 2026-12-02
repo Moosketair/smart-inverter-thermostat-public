@@ -1,11 +1,14 @@
 """Bounded Recorder traversal evidence, independent of HA and retention policy."""
 
+import json
 from datetime import datetime, timedelta
 
 from .history import utc
 
 CHECKPOINT_VERSION = 2
 MAX_INTERVALS = 64
+MAX_PAGE_RECEIPTS = 256 * 6
+RECEIPTS = "pending_receipts"
 STATES = {"unqueried", "queried", "committed", "unknown"}
 
 
@@ -80,6 +83,43 @@ def validate_coverage(marker):
         marker["queried_until"],
     ):
         raise ValueError("invalid_coverage_prefix")
+    receipts = marker.get(RECEIPTS, {})
+    if not isinstance(receipts, dict) or len(receipts) > MAX_PAGE_RECEIPTS:
+        raise ValueError("import_receipt_limit")
+    queried = [
+        (left, right)
+        for left, right, state in intervals
+        if state in ("queried", "committed")
+    ]
+    for identifier, stamp in receipts.items():
+        if (
+            len(identifier) != 64
+            or set(identifier) - set("0123456789abcdef")
+            or not isinstance(stamp, str)
+            or utc(datetime.fromisoformat(stamp)) != stamp
+            or not any(left <= stamp < right for left, right in queried)
+        ):
+            raise ValueError("invalid_import_receipt")
+
+
+def acknowledge_batch(marker, batch):
+    """Keep row IDs, never values, until the coverage checkpoint is submitted."""
+    receipts = dict(marker.get(RECEIPTS, {}))
+    for row in batch:
+        if (
+            row.observation_id in receipts
+            and receipts[row.observation_id] != row.source_recorded_at
+        ):
+            raise ValueError("inconsistent_import_receipt")
+        receipts[row.observation_id] = row.source_recorded_at
+    if len(receipts) > MAX_PAGE_RECEIPTS:
+        raise CoverageLimit("import_receipt_limit")
+    return {**marker, RECEIPTS: receipts}
+
+
+def encode_source_checkpoint(marker):
+    """Canonical representation whether writing a batch or restoring a page."""
+    return json.dumps(marker, separators=(",", ":"))
 
 
 def mark_interval(marker, start, end, state):
@@ -101,7 +141,21 @@ def mark_interval(marker, start, end, state):
     if len(result) > MAX_INTERVALS:
         raise CoverageLimit("coverage_interval_limit")
     cursor, queried = prefixes(result, marker["start"])
-    return {**marker, "intervals": result, "cursor": cursor, "queried_until": queried}
+    updated = {
+        **marker,
+        "intervals": result,
+        "cursor": cursor,
+        "queried_until": queried,
+    }
+    if state == "committed" and RECEIPTS in updated:
+        remaining = {
+            identifier: stamp
+            for identifier, stamp in updated.pop(RECEIPTS).items()
+            if not start <= stamp < end
+        }
+        if remaining:
+            updated[RECEIPTS] = remaining
+    return updated
 
 
 def next_interval(marker, cutoff, *, include_committed=False):

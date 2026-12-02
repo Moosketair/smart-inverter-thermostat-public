@@ -15,7 +15,14 @@ from homeassistant.util import dt as dt_util
 
 from .airflow import AIRFLOW_ROLES, QUEUE_PER_ROLE
 from .heaters import HEATER_FIELDS, HEATER_QUEUE_LIMIT
-from .history import MAX_EXPORT_ROWS, digest, export_records, historical, utc
+from .history import (
+    BOUNDARY_TIME_BASIS,
+    MAX_EXPORT_ROWS,
+    digest,
+    export_records,
+    historical,
+    utc,
+)
 from .history_store import MAX_BATCH, HistoryStore, StorageError, failure_category
 from .observation import Sample, SourceIdentity
 
@@ -192,12 +199,17 @@ class HistoryRuntime:
         policy_fields=None,
         producer_verified=False,
         unchanged_report=False,
+        boundary_proof=False,
     ) -> None:
         """Synchronous bounded enqueue, including event payloads before snapshots."""
         if self.closed:
             return
         c = self.coordinator
         for role, sample in samples.items():
+            if sample.persistent_setpoint:
+                # Presentation axis only: do not change stored evidence,
+                # deduplication or eligibility of the report/transition.
+                sample = replace(sample, persistent_setpoint=False)
             airflow = role in AIRFLOW_ROLES
             if airflow and role not in c.airflow_seen:
                 continue
@@ -315,6 +327,8 @@ class HistoryRuntime:
             )
             if origin == "snapshot":
                 record = replace(record, reference_eligible=False)
+            if boundary_proof:
+                record = replace(record, timestamp_basis=BOUNDARY_TIME_BASIS)
             if (
                 self._heater_queued
                 >= HEATER_QUEUE_LIMIT
@@ -475,6 +489,9 @@ class HistoryRuntime:
                 raise
 
     def _checkpoint(self, clean):
+        from .delivery_guard import REJECTED_DELIVERY_THROUGH
+
+        guard = self.coordinator.delivery_guard
         return (
             "collection_state",
             json.dumps(
@@ -486,7 +503,12 @@ class HistoryRuntime:
                         (record.effective_at for record in self.queue), default=None
                     ),
                     "uncommitted_count": len(self.queue),
-                    "delivery_guard": self.coordinator.delivery_guard.checkpoint(),
+                    "delivery_guard": guard.checkpoint(),
+                    **(
+                        {REJECTED_DELIVERY_THROUGH: utc(guard.rejected_through)}
+                        if guard.rejected_through is not None
+                        else {}
+                    ),
                 }
             ),
         )
@@ -592,7 +614,6 @@ class HistoryRuntime:
         self.export_session = None
         self.coordinator._history_events.clear()
         self.coordinator._heater_events.clear()
-        self.coordinator._history_event_sizes.clear()
         self.coordinator._history_cache_bytes = 0
         self.status["event_cache_accounted_bytes"] = 0
         if self._timer:
@@ -685,10 +706,18 @@ class HistoryRuntime:
         anonymize=True,
         relative_time=True,
         cursor=None,
+        single_file=False,
     ):
         from .history import ROLES
-        from .history_export import KINDS, ExportContinuityError, ExportSession
+        from .history_export import (
+            FILE_PAGE_SIZE,
+            KINDS,
+            ExportContinuityError,
+            ExportSession,
+        )
 
+        if single_file and cursor is not None:
+            raise ValueError("invalid_export_filter")
         if self.closed or self.status["state"] != "ok" or self.exporting:
             raise StorageError("storage_unavailable")
         self.exporting = True
@@ -705,17 +734,24 @@ class HistoryRuntime:
                     snapshot = await self._job(
                         self.store.export_snapshot, dt_util.utcnow()
                     )
-                    self.export_session = ExportSession(
+                    session = ExportSession(
                         utc(start),
                         utc(end),
                         ROLES if roles is None else roles,
                         KINDS if kinds is None else kinds,
-                        page_size,
+                        FILE_PAGE_SIZE if single_file else page_size,
                         format,
                         anonymize,
                         relative_time,
                         snapshot,
                     )
+                    if single_file:
+                        return (
+                            await self._job(self.store.export_file, session),
+                            None,
+                            session.format,
+                        )
+                    self.export_session = session
                 session = self.export_session
                 if session is None:
                     raise ExportContinuityError("export_expired_or_reloaded")

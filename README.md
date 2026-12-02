@@ -6,7 +6,7 @@
 
 ## Français
 
-**`0.1.0-alpha.3` — version expérimentale, exclusivement passive.** Malgré son
+**`0.1.0-alpha.4` — version expérimentale, exclusivement passive.** Malgré son
 nom, cette version observe votre PAC air/air inverter ; elle ne la pilote pas.
 Elle ne régule pas, n'apprend pas et n'envoie aucune commande aux équipements,
 même en cas de panne ou lors du retrait. Elle lit les états Home Assistant (HA)
@@ -45,20 +45,12 @@ l'intégration. Ne pas installer sur une instance de production.
 
 ### Validations et limites
 
-Version de référence : **HA 2026.11.1 / Python 3.14.10**, sur banc isolé
-avec des données synthétiques. La compatibilité HA 2026.11.3 et Container,
-les écrans navigateur FR/EN, l’installation via le Marketplace de bout en
-bout, les contrôles officiels HACS/Hassfest et les équipements réels restent
-non validés. Les icônes sont fournies dans l’intégration. Aucun gain d’énergie
-ni durée minimale de rétention ne sont garantis ; les objectifs de 48 h
-brutes et 90 jours optimisés restent soumis à la capacité. Aucun import
-partiel ni état d’avancement Recorder ne prouve une couverture continue.
+Backend qualifié sur **Core 2026.11.1 et 2026.11.3 / Python 3.14.10** avec données synthétiques ; tests purs Python 3.13.5 et 3.14.10. Chromium FR/EN validé avec le runtime extrait de l’image HA officielle, et Hassfest officiel passé. Pas d’essai Container complet, de validation HACS sur la référence publique, d’installation Marketplace de bout en bout ni d’essai sur de vrais équipements. Un incident Recorder à 999 pages reste non attribué. Le dernier contre-audit indépendant portait uniquement sur Recorder et n’a pas rejoué les tests. Les objectifs de rétention ne sont pas des garanties.
 
 ### Installation depuis une source personnalisée
 
 Uniquement **après publication** et d’abord sur une instance de test isolée.
-Utiliser HA **2026.11.1 ou ultérieur** ; seule `2026.11.1` est la version de
-référence testée. Installer sous un compte administrateur HA. Si le domaine
+Utiliser HA **2026.11.1 ou ultérieur** ; voir les versions testées ci-dessus. Installer sous un compte administrateur HA. Si le domaine
 est déjà installé depuis une autre source, ne pas superposer les deux copies.
 Ne pas modifier les thermostats ou automatisations existants.
 
@@ -84,6 +76,12 @@ Le dépôt est destiné à l’ajout par lien ; aucune candidature au catalogue
 officiel avant la V1.0. Une première installation sur une instance réelle,
 si elle est autorisée séparément, est un pilote progressif effectué manuellement
 par le responsable, après sauvegarde. Ce guide ne l’autorise pas.
+
+### Mise à jour depuis alpha.3 et retour arrière
+
+Arrêter HA sur le banc de test. Vérifier une sauvegarde froide du code alpha.3, de la configuration et des registres HA ainsi que de tout le stockage SQLite SIT, journaux présents compris. Remplacer le code du même domaine sans recréer l’entrée. Après redémarrage, vérifier les sources, l’historique et l’export avant tout autre changement. Pour revenir à alpha.3, arrêter HA et restaurer l’ensemble du même point de sauvegarde sans fusion ni purge Recorder. Le binaire alpha.3 ne reconnaît pas toute la nouvelle preuve de liaison alpha.4.
+
+L’export FR/EN propose des dates/heures et les raccourcis 1 h/24 h/7 j/30 j. Un fichier complet JSON/CSV est borné à 8 000 enregistrements, 8 Mio et 15 s de lecture/encodage : aucun fichier partiel, lien paginé en alternative. « Complet » ne signifie pas couverture continue.
 
 ### Mise à jour depuis alpha.2
 
@@ -123,7 +121,7 @@ alpha.2, sans fusion avec l’état alpha.3. Ne pas purger Recorder.
 
 ## English
 
-**`0.1.0-alpha.3` — experimental and strictly passive.** Despite the name, this
+**`0.1.0-alpha.4` — experimental and strictly passive.** Despite the name, this
 version observes your inverter air-to-air heat pump; it does not control it.
 It does not regulate, learn, or send equipment commands, even on failure or
 removal. It reads Home Assistant (HA) states and exposes its own sensors and
@@ -159,18 +157,12 @@ production instance.
 
 ### Validation and limitations
 
-Reference: **HA 2026.11.1 / Python 3.14.10**, on an isolated synthetic
-test bench. HA 2026.11.3, the Container image, FR/EN browser screens,
-end-to-end Marketplace installation, official HACS/Hassfest checks, and real
-equipment remain unvalidated. The integration ships its icons. No energy
-savings or minimum retention are guaranteed: 48 raw hours and 90 optimized
-days are targets subject to capacity. Partial Recorder imports and their
-progress do not prove continuous coverage.
+Backend qualified on **Core 2026.11.1 and 2026.11.3 / Python 3.14.10** with synthetic data; pure tests on Python 3.13.5 and 3.14.10. EN/FR Chromium tested with the runtime extracted from the official HA image, and official Hassfest passed. No full Container test, HACS validation on the public ref, end-to-end Marketplace installation test, or real equipment test. A Recorder incident at 999 pages is unexplained. The final independent follow-up covered only Recorder and did not rerun tests. Retention targets are not guarantees.
 
 ### Install from a custom repository
 
 Only **after publication**, and start on an isolated test instance. Use HA
-**2026.11.1 or later**; `2026.11.1` is the only tested HA reference version.
+**2026.11.1 or later**; see the tested versions above.
 Use an HA administrator account. If the same domain is already installed from
 another source, do not install over that copy. Leave existing thermostats and
 automations unchanged.
@@ -195,6 +187,12 @@ The repository is meant to be added from a link. No submission to the official
 catalog before V1.0. Any first installation on a real instance is a gradual
 pilot, performed manually by the maintainer after a backup and separate
 approval. This guide does not authorize it.
+
+### Upgrade from alpha.3 and roll back
+
+Stop HA on the test bench. Verify a consistent cold backup of the alpha.3 code, HA configuration and registries, and the entire SIT SQLite store including any journals. Replace the code for the same domain without recreating the entry. After restart check the sources, history and an export before any other change. To roll back, stop HA and restore the whole backup without merging file sets or purging Recorder. Alpha.3 does not recognize all the new alpha.4 binding evidence.
+
+The EN/FR export offers date/time and 1 h/24 h/7 d/30 d shortcuts. A complete JSON/CSV file is limited to 8,000 records, 8 MiB and 15 seconds of reading/encoding. No partial file is sent; a paginated link is available instead. Completeness does not mean continuous coverage.
 
 ### Update from alpha.2
 

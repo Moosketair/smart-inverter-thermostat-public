@@ -1,0 +1,23 @@
+name: HACS
+
+on:
+  push:
+    branches:
+      - main
+      - 'qualification/**'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate the candidate with HACS
+        uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa # main
+        env:
+          # HACS fetches the candidate from GitHub rather than from a checkout.
+          REPOSITORY_REF: ${{ github.sha }}
+        with:
+          category: integration
+          comment: false

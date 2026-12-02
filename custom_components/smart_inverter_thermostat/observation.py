@@ -82,11 +82,38 @@ class Sample:
     supplementary: bool = False
     attribute_status: str | None = None
     setting_support: str | None = None
+    persistent_setpoint: bool = False
 
     @property
     def usable(self) -> bool:
         """Usable for observation, not necessarily as a thermal reference."""
         return self.quality == Quality.VALID
+
+    @property
+    def declaration_status(self) -> str | None:
+        """A current HA setting is not an independent observation or report."""
+        if not self.persistent_setpoint:
+            return None
+        if self.availability != Availability.AVAILABLE:
+            return self.availability.value
+        if self.restored:
+            return "restored"
+        if self.assumed_state:
+            return "assumed"
+        if not self.metadata_valid or self.numeric_valid is not True:
+            return "invalid"
+        if self.source_identity == SourceIdentity.REGISTRY_VERIFIED:
+            return "valid"
+        if self.source_identity == SourceIdentity.ENTITY_ID_ONLY:
+            return "provisional"
+        return "identity_unverified"
+
+    @property
+    def displayable(self) -> bool:
+        """Display a declared setting without granting physical report evidence."""
+        if self.persistent_setpoint:
+            return self.declaration_status in ("valid", "provisional")
+        return self.usable
 
     @property
     def reference_eligible(self) -> bool:
@@ -123,6 +150,8 @@ class Sample:
             self.source_identity,
             self.attribute_status,
             self.setting_support,
+            self.persistent_setpoint,
+            self.restored,
         ) != (
             previous.assumed_state,
             previous.provenance,
@@ -131,13 +160,30 @@ class Sample:
             previous.source_identity,
             previous.attribute_status,
             previous.setting_support,
+            previous.persistent_setpoint,
+            previous.restored,
         ):
             changed.add("provenance")
         return frozenset(changed)
 
     def health(self) -> dict[str, object]:
         """Stable, allowlisted health fields, even when the number is missing."""
+        declaration = self.declaration_status
         return {
+            **(
+                {
+                    "declaration_status": declaration,
+                    "declaration_provenance": (
+                        None
+                        if self.value is None
+                        else "ha_restored_state"
+                        if self.restored
+                        else "ha_current_state"
+                    ),
+                }
+                if declaration is not None
+                else {}
+            ),
             **(
                 {"attribute_status": self.attribute_status}
                 if self.attribute_status

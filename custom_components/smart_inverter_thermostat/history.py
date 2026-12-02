@@ -49,6 +49,7 @@ ROLES = frozenset(
     )
 )
 CONFIRMATION_FIELDS = {"recorder_confirmed_at", "confirmation_collected_at"}
+BOUNDARY_TIME_BASIS = "ha_last_reported_binding_boundary"
 
 
 def direct_times_valid(event, report, collection, binding_start):
@@ -328,7 +329,11 @@ def validate_record(row: dict) -> None:
                 raise ValueError("invalid_timestamp")
     if row["collected_at"] is None or row["physical_measurement_at"] is not None:
         raise ValueError("invalid_physical_time")
-    if row["timestamp_basis"] not in ("ha_last_reported", "recorder_last_updated"):
+    if row["timestamp_basis"] not in (
+        "ha_last_reported",
+        "recorder_last_updated",
+        BOUNDARY_TIME_BASIS,
+    ):
         raise ValueError("invalid_time_basis")
     Quality(row["quality"])
     Availability(row["availability"])
@@ -399,7 +404,20 @@ def validate_record(row: dict) -> None:
         or row["provenance"] != "ha_report"
     ):
         raise ValueError("invalid_eligibility")
-    if row["origin"] == "direct" and row["source_identity"] == "registry_verified":
+    if row["timestamp_basis"] == BOUNDARY_TIME_BASIS:
+        if not (
+            row["origin"] == "direct"
+            and row["kind"] == "report"
+            and row["source_identity"] == "registry_verified"
+            and row["role"] not in HEATER_DOMAINS
+            and row["role"] not in AIRFLOW_ROLES
+            and row["binding_id"]
+            and row["occurrence_id"]
+            and report is not None
+            and row["binding_started_at"] == row["event_at"] == report <= collection
+        ):
+            raise ValueError("invalid_binding_boundary_proof")
+    elif row["origin"] == "direct" and row["source_identity"] == "registry_verified":
         if not row["binding_id"] or not direct_times_valid(
             row["event_at"], report, collection, row["binding_started_at"]
         ):

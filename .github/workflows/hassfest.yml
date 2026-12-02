@@ -1,0 +1,27 @@
+name: Hassfest
+
+on:
+  push:
+    branches:
+      - main
+      - 'qualification/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the candidate SHA
+        run: |
+          git log -1 --format=%H
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Validate the candidate with Hassfest
+        uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235 # master

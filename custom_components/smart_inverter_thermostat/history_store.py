@@ -26,6 +26,7 @@ from .history import (
     validate_discontinuity,
     validate_record,
 )
+from .import_coverage import RECEIPTS, encode_source_checkpoint
 
 DB_VERSION = 3
 APPLICATION_ID = 0x53495432
@@ -347,7 +348,10 @@ class HistoryStore:
 
     @staticmethod
     def _validate_metadata(key, value):
-        if not isinstance(value, str) or len(value) > 16000:
+        import_source = key in {"import:" + field for field in SOURCE_FIELDS}
+        if not isinstance(value, str) or len(value) > (
+            160000 if import_source else 16000
+        ):
             raise StorageError("metadata_limit")
         if key in ("owner",):
             if len(value) != 64 or set(value) - set("0123456789abcdef"):
@@ -390,10 +394,11 @@ class HistoryStore:
                 )
             ):
                 raise StorageError("invalid_collection_checkpoint")
-            if "delivery_guard" in marker:
-                from .delivery_guard import validate_guard
+            from .delivery_guard import rejected_delivery_through, validate_guard
 
+            if "delivery_guard" in marker:
                 validate_guard(marker["delivery_guard"])
+            rejected_delivery_through(marker)
         elif key == "import_run" or key in {
             "import:" + field for field in SOURCE_FIELDS
         }:
@@ -410,6 +415,10 @@ class HistoryStore:
                         raise StorageError("unknown_coverage_version")
                 else:
                     validate_coverage(marker)
+                    if RECEIPTS not in marker and len(value) > 16000:
+                        raise StorageError("metadata_limit")
+            elif import_source and (RECEIPTS in marker or len(value) > 16000):
+                raise StorageError("invalid_legacy_checkpoint")
             generation = marker["generation"]
             if len(generation) != 64 or set(generation) - set("0123456789abcdef"):
                 raise StorageError("invalid_import_generation")
@@ -680,7 +689,7 @@ class HistoryStore:
         )
 
     @classmethod
-    def _insert(cls, db, record):
+    def _insert(cls, db, record, *, existing_only=False):
         if record.origin == "recorder":
             existing = db.execute(
                 "SELECT * FROM observations WHERE id=?", (record.observation_id,)
@@ -752,6 +761,10 @@ class HistoryStore:
                         (payload, record.observation_id),
                     )
                 return True
+            if existing_only:
+                # The atomic page receipt proves processing even if both the
+                # raw row and every individual transition have since been evicted.
+                return False
             if record.reported_at is not None and record.recorder_confirmed_at is None:
                 record = replace(
                     record,
@@ -824,9 +837,39 @@ class HistoryStore:
                 heater_batch = {}
                 skipped_airflow = {}
                 airflow_receipts = self._airflow_loss_receipts
+                import_receipts = {}
+                if (
+                    checkpoint
+                    and rows
+                    and checkpoint[0] in {"import:" + field for field in SOURCE_FIELDS}
+                ):
+                    prior = db.execute(
+                        "SELECT value FROM metadata WHERE key=?", (checkpoint[0],)
+                    ).fetchone()
+                    if prior:
+                        previous, current = (
+                            json.loads(prior[0]),
+                            json.loads(checkpoint[1]),
+                        )
+                        if all(
+                            previous.get(key) == current.get(key)
+                            for key in ("generation", "name", "start", "end")
+                        ):
+                            import_receipts = previous.get(RECEIPTS, {})
                 for record in rows:
                     validate_record(record.payload())
                     if record.effective_at < cutoff:
+                        continue
+                    if (
+                        record.origin == "recorder"
+                        and record.observation_id in import_receipts
+                    ):
+                        if (
+                            record.source_recorded_at
+                            != import_receipts[record.observation_id]
+                        ):
+                            raise StorageError("inconsistent_import_receipt")
+                        changed |= bool(self._insert(db, record, existing_only=True))
                         continue
                     if record.role in AIRFLOW_ROLES:
                         if (
@@ -1002,11 +1045,24 @@ class HistoryStore:
                     self._increment(db, "history_revision", 1)
                 if checkpoint:
                     key, value = checkpoint
-                    if len(key) > 100 or len(value) > 16000:
+                    if len(key) > 100:
                         raise StorageError("checkpoint_limit")
                     self._validate_metadata(key, value)
+                    if key in {"import:" + field for field in SOURCE_FIELDS} and value:
+                        marker = json.loads(value)
+                        if RECEIPTS in marker:
+                            remaining = {
+                                identifier: stamp
+                                for identifier, stamp in marker.pop(RECEIPTS).items()
+                                if stamp >= cutoff
+                            }
+                            if remaining:
+                                marker[RECEIPTS] = remaining
+                            # Same cutoff as the raw/transition/aggregate purge
+                            # above; never forget receipts for retained facts.
+                            value = encode_source_checkpoint(marker)
                     db.execute(
-                        "INSERT OR REPLACE INTO metadata VALUES(?,?)", checkpoint
+                        "INSERT OR REPLACE INTO metadata VALUES(?,?)", (key, value)
                     )
                 # Never reopen for statistics between commit and acknowledgement.
                 # page_count includes pages about to be committed, unlike stat().
@@ -1248,7 +1304,30 @@ class HistoryStore:
             }
 
     def export_page(self, session, cursor=None):
-        from .history_export import ExportContinuityError
+        from .history_export import ExportLimitError
+
+        items, gaps, following = self.export_slice(session, cursor)
+        try:
+            return session.encode(items, gaps, following), following
+        except ExportLimitError:
+            raise
+        except (ValueError, KeyError, TypeError) as error:
+            raise StorageError("read_error") from error
+
+    def export_file(self, session):
+        from .history_export import ExportContinuityError, ExportLimitError
+
+        try:
+            return session.encode_file(self.export_slice)
+        except (ExportContinuityError, ExportLimitError):
+            raise
+        except (ValueError, KeyError, TypeError) as error:
+            raise StorageError("read_error") from error
+
+    def export_slice(self, session, cursor=None, *, include_gaps=True, deadline=None):
+        from time import monotonic
+
+        from .history_export import ExportContinuityError, ExportLimitError
 
         position = session.position(cursor)
         start = max(session.start, session.snapshot["retention_cutoff"])
@@ -1256,8 +1335,16 @@ class HistoryStore:
         placeholders = ",".join("?" for _ in session.roles)
         limit = session.page_size + 1
         upper = session.snapshot["upper"]
+
+        def timed_out():
+            return deadline is not None and monotonic() >= deadline
+
         try:
+            if timed_out():
+                raise ExportLimitError("export_time_limit")
             with self._connect() as db:
+                if deadline is not None:
+                    db.set_progress_handler(timed_out, 1000)
                 revision = db.execute(
                     "SELECT value FROM metadata WHERE key='history_revision'"
                 ).fetchone()
@@ -1416,32 +1503,45 @@ class HistoryStore:
                         break
                 more = len(merged) > session.page_size
                 merged = merged[: session.page_size]
-                gaps = [
-                    dict(
-                        zip(
-                            ("source_id", "role", "start", "end", "reason", "count"),
-                            item,
-                            strict=True,
+                gaps = (
+                    [
+                        dict(
+                            zip(
+                                (
+                                    "source_id",
+                                    "role",
+                                    "start",
+                                    "end",
+                                    "reason",
+                                    "count",
+                                ),
+                                item,
+                                strict=True,
+                            )
                         )
-                    )
-                    for item in db.execute(
-                        f"SELECT source,role,start,end,reason,count FROM discontinuities WHERE role IN ({placeholders}) "
-                        "AND end>=? AND start<=? AND rowid<=? ORDER BY start,end LIMIT ?",
-                        (
-                            *session.roles,
-                            start,
-                            end,
-                            upper["discontinuities"],
-                            MAX_GAPS,
-                        ),
-                    )
-                ]
+                        for item in db.execute(
+                            f"SELECT source,role,start,end,reason,count FROM discontinuities WHERE role IN ({placeholders}) "
+                            "AND end>=? AND start<=? AND rowid<=? ORDER BY start,end LIMIT ?",
+                            (
+                                *session.roles,
+                                start,
+                                end,
+                                upper["discontinuities"],
+                                MAX_GAPS,
+                            ),
+                        )
+                    ]
+                    if include_gaps
+                    else []
+                )
             next_cursor = session.cursor(merged[-1][0]) if more else None
-            return session.encode(
-                [item[1] for item in merged], gaps, next_cursor
-            ), next_cursor
-        except ExportContinuityError:
+            return [item[1] for item in merged], gaps, next_cursor
+        except (ExportContinuityError, ExportLimitError):
             raise
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT and timed_out():
+                raise ExportLimitError("export_time_limit") from error
+            raise StorageError("read_error") from error
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
             raise StorageError("read_error") from error
 

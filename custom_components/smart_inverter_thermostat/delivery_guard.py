@@ -7,6 +7,22 @@ from .heaters import HEATER_FIELDS
 from .history import digest, utc
 
 GUARD_STATES = {"ready", "legacy_unknown", "interrupted_unknown"}
+REJECTED_DELIVERY_THROUGH = "rejected_delivery_through"
+
+
+def rejected_delivery_through(checkpoint):
+    """Read the optional quarantine independently of legacy guard v1."""
+    if REJECTED_DELIVERY_THROUGH not in checkpoint:
+        return None
+    stamp = checkpoint[REJECTED_DELIVERY_THROUGH]
+    if not isinstance(stamp, str) or utc(datetime.fromisoformat(stamp)) != stamp:
+        raise ValueError("invalid_rejected_delivery_horizon")
+    rejected = datetime.fromisoformat(stamp)
+    saved = checkpoint.get("delivery_guard")
+    unscoped = saved["watermarks"].get("unscoped") if saved else None
+    if unscoped is None or datetime.fromisoformat(unscoped) < rejected:
+        raise ValueError("uncovered_rejected_delivery_horizon")
+    return rejected
 
 
 def validate_guard(marker):
@@ -37,6 +53,7 @@ class DeliveryGuard:
         self.scope = digest(scope)
         self.watermarks = {}
         self.excluded = {}
+        self.rejected_through: datetime | None = None
 
     def remember(self, field, stamp):
         self.watermarks[field] = max(self.watermarks.get(field, stamp), stamp)
@@ -52,23 +69,39 @@ class DeliveryGuard:
             self.remember("unscoped", max(self.watermarks.values()))
         self.retire()
 
+    def reject(self, stamp):
+        """Quarantine an untrusted occurrence, not just its qualification."""
+        if self.rejected_through is None or stamp > self.rejected_through:
+            self.rejected_through = stamp
+        self.remember("unscoped", stamp)
+        self.retire()
+
+    def quarantines(self, stamp):
+        """After recognition is lost ambiguity cannot create a direct row."""
+        return self.rejected_through is not None and stamp <= self.rejected_through
+
     def restore(self, previous, *, has_history):
         if self.state != "restoring":
             return  # Same-runtime recovery retains all in-memory deliveries.
         saved = previous.get("delivery_guard") if previous else None
         if saved is not None:
             validate_guard(saved)
+        rejected = rejected_delivery_through(previous) if previous else None
+        if saved is not None:
+            restored_state = saved["state"]
+            if restored_state == "ready" and not previous["clean"]:
+                restored_state = "interrupted_unknown"
             for field, stamp in saved["watermarks"].items():
                 self.remember(field, datetime.fromisoformat(stamp))
             if saved["scope"] != self.scope:
                 self.unscoped()
-            self.state = saved["state"]
-            if self.state == "ready" and not previous["clean"]:
-                self.state = "interrupted_unknown"
         else:
-            self.state = "legacy_unknown" if previous or has_history else "ready"
+            restored_state = "legacy_unknown" if previous or has_history else "ready"
+        if rejected is not None:
+            self.reject(rejected)
         # Also exclude events received while opening was unavailable.
         self.retire()
+        self.state = restored_state
 
     def allows(self, field, stamp):
         return self.state == "ready" and not self.excludes(field, stamp)

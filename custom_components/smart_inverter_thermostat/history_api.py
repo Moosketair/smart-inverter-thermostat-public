@@ -4,7 +4,7 @@ from homeassistant.components.http import HomeAssistantView, require_admin
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .history_export import ExportContinuityError
+from .history_export import ExportContinuityError, ExportLimitError
 from .history_store import StorageError
 
 
@@ -62,13 +62,30 @@ class HistoryExportView(HomeAssistantView):
                 else None,
                 page_size=int(request.query.get("page_size", "1000")),
                 cursor=cursor,
+                single_file=request.query.get("single_file") == "true",
             )
+        except ExportLimitError as error:
+            response = self.json(
+                {
+                    "error": str(error),
+                    "message": {
+                        "fr": "Aucun fichier partiel. Réduisez la période ou utilisez le lien paginé.",
+                        "en": "No partial file was sent. Shorten the period or use the paginated link.",
+                    },
+                },
+                413,
+            )
+            response.headers["Cache-Control"] = "no-store"
+            return response
         except ExportContinuityError as error:
             return self.json({"error": str(error), "restart_required": True}, 409)
         except (KeyError, ValueError, StorageError):
             return self.json({"error": "invalid_request_or_export_limit"}, 400)
         response = self.json({})
-        response.text = payload
+        if isinstance(payload, bytes):
+            response.body = payload
+        else:
+            response.text = payload
         response.content_type = "text/csv" if format == "csv" else "application/json"
         response.headers["Content-Disposition"] = (
             f'attachment; filename="sit-history.{format}"'

@@ -1,7 +1,7 @@
 """Bounded, event-driven observation of HA's existing state machine."""
 
 import logging
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -25,6 +25,7 @@ from .airflow import AIRFLOW_ROLES, OPTION_ROLES
 from .const import (
     CONF_CLIMATE,
     CONF_POWER,
+    CONF_REFERENCE,
     CONF_ROOM,
     CONF_SOURCE_MAX_AGES,
     DOMAIN,
@@ -35,12 +36,16 @@ from .event_budget import (
     MAX_EVENT_BYTES,
     MAX_EVENT_NODES,
     REJECTION_REASONS,
-    admission_weight,
+    admission_rejection,
+    delivery_entity_id,
     delivery_key,
+    exact_write,
+    receipt_bytes,
 )
 from .ha_adapter import (
     ROLE_FIELDS,
     capabilities,
+    delivery_attributes,
     discovered_airflow,
     is_restored,
     measurement_unit,
@@ -78,7 +83,6 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             **{key: key for key in self.heaters},
         }
         self.airflow_seen: set[str] = set()
-        self._airflow_floor: datetime | None = None
         self._airflow_last_current: tuple | None = None
         self._source_references = {
             **stable_sources(hass, entry.data),
@@ -114,11 +118,14 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         self.history = None
         self._identities: dict[str, SourceIdentity] = {}
         self._identity_epochs = {}
-        self._heater_cache_floor = {}
+        self._binding_report_floors: dict[str, datetime] = {}
+        self._binding_witnesses: dict[str, tuple[int, datetime, datetime] | None] = {}
         self._history_events = OrderedDict()
         self._event_rejections = dict.fromkeys(REJECTION_REASONS, 0)
+        self._event_rejections_by_field = {}
+        self.source_deliveries = Counter()
+        self.runtime_reports = {}
         self._heater_events = OrderedDict()
-        self._history_event_sizes = {}
         self._history_cache_bytes = 0
         self.delivery_guard = DeliveryGuard(
             [
@@ -328,10 +335,21 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 "event_cache_rejections", 0
             ),
             "admission_rejections_by_reason": dict(self._event_rejections),
+            "admission_rejections_by_role": {
+                field: dict(counts)
+                for field, counts in self._event_rejections_by_field.items()
+            },
+            "accounting": "receipt_payload_excludes_index_overhead",
             "capacity_evictions": self.history.status.get("event_cache_evictions", 0),
             "recognized_deliveries": self.history.status.get("event_cache_hits", 0),
             "recognized_events_retired": self.history.status.get(
                 "event_cache_recheck_retirements", 0
+            ),
+            "quarantined_deliveries": self.history.status.get(
+                "event_cache_quarantines", 0
+            ),
+            "blocked_pending_guard": self.history.status.get(
+                "blocked_pending_delivery_guard", 0
             ),
             "scope": "runtime_delivery_recognition_not_storage_drops",
         }
@@ -349,7 +367,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             "reference",
         } & self.data.keys()
         if any(
-            not self.data[key].usable or self.data[key].assumed_state is True
+            not self.data[key].displayable or self.data[key].assumed_state is True
             for key in required
         ):
             return "degraded"
@@ -368,10 +386,35 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         now = dt_util.utcnow()
         states = self._read_states(now)
         history = self.history
+        guard = self.delivery_guard
+        entity_id = delivery_entity_id(event)
+        fields = tuple(
+            key for key, resolved in self.sources.items() if resolved == entity_id
+        )
+        if history is not None and guard.state == "restoring":
+            # Until the durable quarantine is known, even an unverified row
+            # could record a forbidden replay. Don't queue or qualify it.
+            guard.reject(event.time_fired)
+            self.source_deliveries.update(fields)
+            history.status["blocked_pending_delivery_guard"] = (
+                history.status.get("blocked_pending_delivery_guard", 0) + 1
+            )
+            current = self._current_samples(states, now)
+            self._ingest_event_snapshot(current)
+            self._publish(current, now)
+            return
+        domain = entity_id.partition(".")[0] if entity_id else ""
+        rejection = admission_rejection(
+            event, set().union(*(delivery_attributes(key, domain) for key in fields))
+        )
         receipt = delivery_key(event) if history else None
         recognized = receipt in self._history_events
+        if not recognized:
+            self.source_deliveries.update(fields)
         if history is None or history.closed:
-            if not recognized:
+            if rejection is not None:
+                guard.reject(event.time_fired)
+            elif not recognized and not guard.quarantines(event.time_fired):
                 self._event_samples(event, states, now)
             self._publish(self._current_samples(states, now), now)
             return
@@ -382,35 +425,27 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             history.status["event_cache_hits"] = (
                 history.status.get("event_cache_hits", 0) + 1
             )
-            size, _ = admission_weight(event)
-            if size is None:
-                self._history_events.pop(receipt)
+            if rejection is not None:
+                occurrence = self._history_events.pop(receipt)
                 self._heater_events.pop(receipt, None)
-                self._history_cache_bytes -= self._history_event_sizes.pop(receipt)
+                self._history_cache_bytes -= receipt_bytes(receipt, occurrence)
                 history.status["event_cache_recheck_retirements"] = (
                     history.status.get("event_cache_recheck_retirements", 0) + 1
                 )
-                self.delivery_guard.retire()
-            else:
-                self._history_cache_bytes += size - self._history_event_sizes[receipt]
-                self._history_event_sizes[receipt] = size
+                guard.reject(event.time_fired)
             history.status["event_cache_accounted_bytes"] = self._history_cache_bytes
             current = self._current_samples(states, now)
             self._ingest_event_snapshot(current)
             self._publish(current, now)
             return
-        from .history import digest, direct_times_valid
+        if rejection is None and not guard.quarantines(event.time_fired):
+            from .history import digest, direct_times_valid
 
-        occurrence = digest([self.history.session, self.history.next_occurrence()])
-        entity_id = event.data["entity_id"]
-        # Record the durable exclusion before this delivery can advance it
-        # (including when the event graph itself is refused or evicts another).
-        airflow_preexcluded = self.delivery_guard.excludes(
-            CONF_CLIMATE, event.time_fired
-        )
-        size, rejection = admission_weight(event)
-        if size is not None:
-            heater_event = any(self.sources[key] == entity_id for key in self.heaters)
+            occurrence = digest([history.session, history.next_occurrence()])
+            # Read the exclusion before this delivery can evict another.
+            airflow_preexcluded = guard.excludes(CONF_CLIMATE, event.time_fired)
+            size = receipt_bytes(receipt, occurrence)
+            heater_event = any(key in self.heaters for key in fields)
             # Make room among *previous* deliveries. Retirement cannot exclude
             # the incoming occurrence merely because it needs a cache slot.
             while self._history_events and (
@@ -422,43 +457,50 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                     not heater_event or len(self._heater_events) >= HEATER_EVENT_LIMIT
                 ):
                     retired, _ = self._heater_events.popitem(last=False)
-                    del self._history_events[retired]
+                    retired_occurrence = self._history_events.pop(retired)
                 else:
-                    retired, _ = self._history_events.popitem(last=False)
+                    retired, retired_occurrence = self._history_events.popitem(
+                        last=False
+                    )
                     self._heater_events.pop(retired, None)
-                self._history_cache_bytes -= self._history_event_sizes.pop(retired)
+                self._history_cache_bytes -= receipt_bytes(retired, retired_occurrence)
                 history.status["event_cache_evictions"] = (
                     history.status.get("event_cache_evictions", 0) + 1
                 )
                 self.delivery_guard.retire()
             self._history_events[receipt] = occurrence
-            self._history_event_sizes[receipt] = size
             self._history_cache_bytes += size
             if heater_event:
                 self._heater_events[receipt] = None
         else:
-            self._event_rejections[rejection] += 1
-            self.history.status["event_cache_rejections"] = (
-                self.history.status.get("event_cache_rejections", 0) + 1
-            )
-            self.delivery_guard.remember("unscoped", event.time_fired)
-            self.delivery_guard.retire()
-        event_samples = self._event_samples(event, states, now, airflow_preexcluded)
+            if rejection is not None:
+                self._event_rejections[rejection] += 1
+                for field in fields or ("unscoped",):
+                    counts = self._event_rejections_by_field.setdefault(field, {})
+                    counts[rejection] = counts.get(rejection, 0) + 1
+                history.status["event_cache_rejections"] = (
+                    history.status.get("event_cache_rejections", 0) + 1
+                )
+                guard.reject(event.time_fired)
+            else:
+                history.status["event_cache_quarantines"] = (
+                    history.status.get("event_cache_quarantines", 0) + 1
+                )
+            current = self._current_samples(states, now)
+            self._ingest_event_snapshot(current)
+            self._publish(current, now)
+            return
+        event_samples, boundary_writes = self._event_samples(
+            event, states, now, airflow_preexcluded
+        )
         current = self._current_samples(states, now)
         self.history.status["event_cache_accounted_bytes"] = self._history_cache_bytes
         state = event.data.get("new_state")
         old = event.data.get("old_state")
-        unchanged = event.event_type == EVENT_STATE_REPORTED or (
-            old is not None
-            and state is not None
-            and old.state == state.state
-            and old.attributes == state.attributes
-        )
-        if entity_id not in self.sources.values():
+        unchanged = event.event_type == EVENT_STATE_REPORTED or exact_write(old, state)
+        if not fields:
             self.delivery_guard.remember("unscoped", event.time_fired)
-        for key, resolved in self.sources.items():
-            if resolved != entity_id:
-                continue
+        for key in fields:
             self.delivery_guard.remember(key, event.time_fired)
             identity = self._identities[key]
             if identity not in (
@@ -467,13 +509,14 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             ):
                 continue
             epoch = self._identity_epochs[key]
+            boundary_write = key in boundary_writes
             samples = event_samples.get(key, {})
             if not samples:
                 continue
             verified_delivery = (
                 state is not None
                 and states[key] is state
-                and event.time_fired > epoch[1]
+                and (boundary_write or event.time_fired > epoch[1])
                 and self.history.status["state"] == "ok"
                 and self.delivery_guard.allows(key, event.time_fired)
             )
@@ -489,9 +532,17 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 if prior_policy and report is not None:
                     # An unrecognized late payload must not acquire the new policy.
                     sample = sample.with_report(report, 0)
-                if not (
+                boundary_proof = (
+                    boundary_write
+                    and verified_delivery
+                    and not prior_policy
+                    and identity == SourceIdentity.REGISTRY_VERIFIED
+                    and report == effective == epoch[1]
+                )
+                if not boundary_proof and not (
                     verified_delivery
                     and direct_times_valid(effective, report, now, epoch[1])
+                    and report > self._binding_report_floors[key]
                     and not prior_policy
                     and effective <= event.time_fired <= now
                 ):
@@ -502,6 +553,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                     event_at=effective,
                     occurrence_id=occurrence,
                     unchanged_report=unchanged,
+                    boundary_proof=boundary_proof,
                     producer_verified=(
                         key in self.heaters
                         and state is not None
@@ -544,7 +596,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
 
     def _heater_delivery_belongs(self, field, state, current, fired, report, now):
         """Attribution is a prerequisite, not a weaker quality classification."""
-        floor = self._heater_cache_floor[field]
+        floor = self._binding_report_floors[field]
         if state is None or state is not current or fired <= floor:
             return False
         if report is not None and report <= floor:
@@ -560,14 +612,49 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         # witnesses a new producer delivery; it still cannot certify the time.
         return floor < state.last_updated <= now
 
+    @staticmethod
+    def _state_witness(state):
+        # HA allocates a new last_updated object for each new native State.
+        # Keep that date alive, not the State or its graph, for address reuse.
+        return (id(state), state.last_updated, state.last_reported) if state else None
+
+    def _new_boundary_write(self, field, event, old, state, report):
+        """Check the native write against the State observed when binding."""
+        predecessor = self._binding_witnesses[field]
+        if predecessor is None:
+            return False
+        state_id, updated, previous_report = predecessor
+        if event.event_type == EVENT_STATE_REPORTED:
+            advances = (
+                id(state) == state_id
+                and state.last_updated is updated
+                and event.data.get("old_last_reported") is previous_report
+                and report is state.last_reported
+                and report is not previous_report
+            )
+        else:
+            advances = (
+                old is not None
+                and id(old) == state_id
+                and old.last_updated is updated
+                and old.last_reported is previous_report
+                and state is not old
+                and report is state.last_updated is state.last_reported
+                and state.context is event.context
+            )
+        if advances:
+            self._binding_witnesses[field] = self._state_witness(state)
+        return advances
+
     def _event_samples(
         self, event, states, now, airflow_preexcluded=False
-    ) -> dict[str, dict[str, Sample]]:
+    ) -> tuple[dict[str, dict[str, Sample]], set[str]]:
         """Separate relevant HA reports from unrelated writes and quality changes."""
         entity_id = event.data["entity_id"]
         state = event.data.get("new_state")
         old = event.data.get("old_state")
         repeated = event.event_type == EVENT_STATE_REPORTED
+        exact = repeated or exact_write(old, state)
         # State.last_reported mutates; the HA event supplies the immutable date.
         report = (
             event.data.get("last_reported")
@@ -575,6 +662,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             else (state.last_updated if state else None)
         )
         result = {}
+        boundary_writes = set()
         for field, resolved in self.sources.items():
             identity = self._identities[field]
             if (
@@ -590,6 +678,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             if field in self.heaters and not self._heater_delivery_belongs(
                 field, state, states[field], event.time_fired, report, now
             ):
+                self._count_report(field, "heater_attribution_excluded")
                 continue
             age = self.max_ages[field]
             current = state is not None and state is states[field]
@@ -625,9 +714,31 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 # Neither the removed object nor its event graph is retained.
                 latest_current = True
                 self._airflow_last_current = None
+            floor = self._binding_report_floors[field]
+            boundary_write = (
+                field not in self.heaters
+                and latest
+                and report == floor == self._identity_epochs[field][1]
+                and report == event.time_fired <= now
+                and self._new_boundary_write(field, event, old, state, report)
+            )
+            if boundary_write:
+                boundary_writes.add(field)
+            elif event.time_fired == self._identity_epochs[field][1] and (
+                state is not None
+                or self.delivery_guard.excludes(field, event.time_fired)
+            ):
+                # The boundary proof belongs to the event, not to individual
+                # roles. A secondary quality transition cannot survive a replay.
+                # An unremembered native late removal still documents a gap.
+                continue
+            if latest and report > floor:
+                # Once the source advances, do not accept a later clock rollback
+                # as a continuation of the opening instant.
+                self._binding_witnesses[field] = None
             airflow = field == CONF_CLIMATE and (
-                self._airflow_floor < event.time_fired <= now
-                and (report is None or self._airflow_floor < report <= event.time_fired)
+                floor < event.time_fired <= now
+                and (report is None or floor < report <= event.time_fired)
                 and (not airflow_preexcluded or latest_current)
             )
             before = sample_source(old, field, identity, now, age, airflow=airflow)
@@ -649,13 +760,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 last = self.last_values.get(role) if current else None
                 has_value = sample.value is not None and not restored
                 relevant = has_value and (
-                    repeated
-                    # HA force_update may emit state_changed for an exact rewrite.
-                    or (
-                        comparable
-                        and old.state == state.state
-                        and old.attributes == state.attributes
-                    )
+                    exact
                     or (
                         comparable
                         and previous.value != sample.value
@@ -694,22 +799,26 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 if relevant and report is not None:
                     selected[role] = sample.with_report(report, age)
                     prior_report = self.last_reports.get(role)
-                    if (
-                        latest
-                        and self._identity_epochs[field][1]
-                        <= report
-                        <= event.time_fired
-                        <= now
-                        and (
-                            field not in self.policy_since
-                            or report > self.policy_since[field]
-                        )
-                        and (future_exclusion is None or report > future_exclusion)
-                        and not self.delivery_guard.excludes(field, event.time_fired)
-                        and (prior_report is None or report >= prior_report)
+                    if not latest:
+                        decision = "not_current"
+                    elif not (
+                        boundary_write or floor < report <= event.time_fired <= now
+                    ) or (future_exclusion is not None and report <= future_exclusion):
+                        decision = "time_excluded"
+                    elif (
+                        field in self.policy_since
+                        and report <= self.policy_since[field]
                     ):
+                        decision = "policy_excluded"
+                    elif self.delivery_guard.excludes(field, event.time_fired):
+                        decision = "guard_excluded"
+                    elif prior_report is not None and report < prior_report:
+                        decision = "out_of_order"
+                    else:
+                        decision = "applied"
                         self._reports[role] = (report, signature)
                         self.last_reports[role] = report
+                    self._count_report(role, decision)
                 elif not repeated and (
                     role in new_roles
                     or previous.availability != sample.availability
@@ -719,7 +828,12 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                     selected[role] = sample
                     if latest:
                         self._reports.pop(role, None)
-        return result
+        return result, boundary_writes
+
+    def _count_report(self, role, decision):
+        if role not in self.runtime_reports:
+            self.runtime_reports[role] = Counter()
+        self.runtime_reports[role][decision] += 1
 
     @callback
     def _stopping(self, event: Event) -> None:
@@ -737,7 +851,6 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         self._cancel_age_timer()
         self._history_events.clear()
         self._heater_events.clear()
-        self._history_event_sizes.clear()
         self._history_cache_bytes = 0
         if self.history:
             self.history.stop_accepting()
@@ -842,16 +955,15 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 and key not in self.conflicted_meters
                 else None
             )
-            if key in self.heaters and (epoch is None or epoch[0] != signature):
-                # A cached State (including a future date) predates this binding.
-                self._heater_cache_floor[key] = (
+            if epoch is None or epoch[0] != signature:
+                # Equality requires object-lineage evidence captured before the
+                # callback, not equal clocks or today's registry entry alone.
+                self._binding_report_floors[key] = (
                     max(now, states[key].last_reported) if states[key] else now
                 )
-            if key == CONF_CLIMATE and (epoch is None or epoch[0] != signature):
-                self._airflow_floor = (
-                    max(now, states[key].last_reported) if states[key] else now
-                )
-                self._airflow_last_current = None
+                self._binding_witnesses[key] = self._state_witness(states[key])
+                if key == CONF_CLIMATE:
+                    self._airflow_last_current = None
         self.capabilities = capabilities(states[CONF_CLIMATE])
         self._identities = identities
         return states
@@ -885,6 +997,12 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                         sample.unit,
                         signature[1],
                     )
+                if key == CONF_REFERENCE:
+                    # A missing state still has a known kind while its name is
+                    # resolved. Never infer persistence for a sensor source.
+                    domain = self.sources[key].partition(".")[0]
+                    if domain in ("climate", "input_number", "number"):
+                        sample = replace(sample, persistent_setpoint=True)
                 data[role] = sample
         return data
 

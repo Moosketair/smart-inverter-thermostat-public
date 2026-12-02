@@ -159,12 +159,12 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
 
     @property
     def available(self) -> bool:
-        """Stale/invalid/missing values are never exposed as current readings."""
+        """Expose qualified readings or current declared settings, separately."""
         if self.entity_description.key == "source_health":
             return True
         return (
             super().available
-            and self.coordinator.data[self.entity_description.key].usable
+            and self.coordinator.data[self.entity_description.key].displayable
         )
 
     @property
@@ -173,7 +173,7 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
         if self.entity_description.key == "source_health":
             return self.coordinator.health_status
         sample = self.coordinator.data[self.entity_description.key]
-        return sample.value if sample.usable else None
+        return sample.value if sample.displayable else None
 
     @property
     def capability_attributes(self) -> dict[str, Any] | None:

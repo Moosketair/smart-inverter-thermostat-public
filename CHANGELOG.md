@@ -1,5 +1,38 @@
 # Changelog / Journal des changements
 
+## 0.1.0-alpha.4
+
+- Macro-lot 01 : l’observateur distingue une nouvelle écriture HA à
+  l’ouverture d’une liaison d’un rejeu. L’import conserve la distinction
+  interrogé/committé lorsqu’une annulation survient après un lot de lignes.
+  Export natif FR/EN par raccourci ou date/heure, avec fichier complet borné.
+- Macro-lot 01: the observer distinguishes a new HA write at binding time
+  from replay. Recorder import keeps queried and committed pages separate
+  when cancellation follows a row batch. Native date/time and preset
+  exports can download a bounded complete file.
+
+- Alpha.4-A : le reçu de livraison HA ne parcourt plus les attributs étrangers
+  et comptabilise son propre poids. Une consigne persistante peut être affichée
+  sans rapport frais ni requalification de l’historique existant. Les
+  livraisons malformées ou antidatées restent non qualifiables au rejeu.
+  Le lien signé du formulaire s’ouvre dans un nouvel onglet.
+- Alpha.4-A: delivery receipts no longer scan unrelated HA attributes and
+  account for their own size. A persistent setpoint can be shown without a fresh
+  report or reclassifying existing history. Malformed or backdated deliveries
+  cannot qualify on replay. The signed form link opens in a new tab.
+
+- Qualification isolée : backend Core 2026.11.1 et 2026.11.3, tests purs
+  Python 3.13.5 et 3.14.10, Chromium FR/EN sur le runtime de l’image HA
+  officielle et Hassfest officiel. Pas d’essai Container complet ni de
+  validation HACS sur la référence publique. Incident réel Recorder à 999
+  pages non attribué. Dernier contre-audit indépendant ciblé sur Recorder,
+  par lecture ; tests exécutés par Build.
+- Isolated qualification: Core 2026.11.1 and 2026.11.3 backend, pure tests
+  on Python 3.13.5 and 3.14.10, Chromium EN/FR on the official HA image
+  runtime and official Hassfest. No full Container test or HACS validation
+  of the public ref. The live Recorder incident at 999 pages is unexplained.
+  Final independent Recorder follow-up was read-only; Build ran the tests.
+
 ## 0.1.0-alpha.3
 
 ### Français
