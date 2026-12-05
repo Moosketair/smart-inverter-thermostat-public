@@ -68,7 +68,7 @@
       "heater_ages": {"title": "Maximum HA report ages (seconds)", "data": {"heater_temperature": "Dedicated local temperature", "heater_power": "Dedicated electrical power", "heater_state": "Declared on/off state", "heater_mode": "Requested HVAC mode", "heater_activity": "Reported HVAC activity"}},
       "freshness": {
         "title": "Source freshness",
-        "description": "Set the maximum age of a relevant Home Assistant report for each configured source (60 to 86400 seconds). These settings do not prove when a physical measurement was taken or whether a device is working. They apply immediately without changing sources or rewriting history.",
+        "description": "Set the maximum age of a relevant Home Assistant report for each configured source (60 to 86400 seconds). Room and outdoor temperatures can still show the last known value after expiry, for context only. A Home Assistant report does not prove a new physical measurement. These settings apply immediately without changing sources or rewriting history.",
         "data": {
           "climate_entity": "Native heat pump (seconds)",
           "room_temperature_entity": "Room temperature (seconds)",
@@ -232,12 +232,38 @@
       "fan_mode": {"name": "Declared fan mode"},
       "swing_mode": {"name": "Declared swing mode"},
       "swing_horizontal_mode": {"name": "Declared horizontal swing mode"},
-      "room": {"name": "Observed room temperature"},
+      "room": {"name": "Observed room temperature", "state_attributes": {
+        "reported_at": {"name": "Last applicable Home Assistant report"},
+        "reading_status": {"name": "Reading status", "state": {
+          "recent_ha_report": "Recent Home Assistant report",
+          "last_known": "Last known value (report too old)",
+          "no_report": "Available value, no qualifying report",
+          "assumed": "Assumed by the source",
+          "unavailable": "Source not available",
+          "invalid": "Invalid reading",
+          "identity_uncertain": "Source identity not verified",
+          "restored": "Restored state, no qualifying report",
+          "missing": "No value"
+        }}
+      }},
       "setpoint": {"name": "Observed heat pump setpoint"},
       "target_low": {"name": "Observed lower setpoint"},
       "target_high": {"name": "Observed upper setpoint"},
       "internal": {"name": "Heat pump internal temperature"},
-      "outdoor": {"name": "Observed outdoor temperature"},
+      "outdoor": {"name": "Observed outdoor temperature", "state_attributes": {
+        "reported_at": {"name": "Last applicable Home Assistant report"},
+        "reading_status": {"name": "Reading status", "state": {
+          "recent_ha_report": "Recent Home Assistant report",
+          "last_known": "Last known value (report too old)",
+          "no_report": "Available value, no qualifying report",
+          "assumed": "Assumed by the source",
+          "unavailable": "Source not available",
+          "invalid": "Invalid reading",
+          "identity_uncertain": "Source identity not verified",
+          "restored": "Restored state, no qualifying report",
+          "missing": "No value"
+        }}
+      }},
       "reference": {"name": "Desired user temperature"},
       "group_power": {"name": "Outdoor group electrical power"}
     }

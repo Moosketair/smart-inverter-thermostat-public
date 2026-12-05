@@ -1,5 +1,45 @@
 # Changelog / Journal des changements
 
+## 0.1.0-alpha.5
+
+### Français
+
+- Disponibilité HA, fraîcheur du rapport et dernière valeur connue restent
+  distinctes. Les températures ambiante et extérieure peuvent rester visibles
+  pour contexte sans rapport frais ; une source indisponible reste indisponible.
+  Les seuils restent réglables par source, et les autres signaux gardent leurs
+  propres règles.
+- Ni affichage, ni rejeu non probant, ni rechargement ne rajeunit une preuve.
+  Une écriture HA attestée ne date pas la mesure physique. Le contexte
+  affiché ne crée ni mesure historique ni couverture. Aucun changement de
+  Zigbee2MQTT n’est requis.
+- SIT passe de `helper` à `service` et apparaît dans Intégrations. La mise à
+  niveau depuis alpha.4 conserve l’entrée, les identifiants et l’historique.
+  Observer uniquement : aucune régulation ni commande d’équipement.
+- Alpha expérimentale et strictement passive. Qualification sur données
+  synthétiques en environnements isolés : Core 2026.11.3 a été testé avec
+  les fixtures et dépendances de référence 2026.11.1. Aucun essai sur une
+  image Home Assistant Container complète ni validation matérielle réelle
+  de cette alpha. La recette réelle reste à effectuer après publication.
+
+### English
+
+- HA availability, report freshness and the last known value remain distinct.
+  Room and outdoor temperatures may remain visible for context without a
+  fresh report; unavailable sources stay unavailable. Thresholds remain
+  configurable per source, and other signals keep their own policies.
+- Display, unproven replays and reloads do not renew evidence. An attested HA
+  write is not a physical measurement timestamp. Display context does not
+  create historical measurements or coverage. No Zigbee2MQTT changes are required.
+- SIT moves from `helper` to `service` and appears under Integrations.
+  Upgrading from alpha.4 preserves the entry, identifiers and history.
+  Observation only: no regulation or equipment commands.
+- Experimental and strictly passive alpha. Qualification used synthetic
+  data in isolated test environments: Core 2026.11.3 was tested with the
+  2026.11.1 reference fixtures and dependencies. This alpha was not tested
+  in a full Home Assistant Container image or validated on real equipment.
+  Real-world acceptance testing remains to be done after publication.
+
 ## 0.1.0-alpha.4
 
 - Macro-lot 01 : l’observateur distingue une nouvelle écriture HA à
@@ -24,14 +64,13 @@
 - Qualification isolée : backend Core 2026.11.1 et 2026.11.3, tests purs
   Python 3.13.5 et 3.14.10, Chromium FR/EN sur le runtime de l’image HA
   officielle et Hassfest officiel. Pas d’essai Container complet ni de
-  validation HACS sur la référence publique. Incident réel Recorder à 999
-  pages non attribué. Dernier contre-audit indépendant ciblé sur Recorder,
-  par lecture ; tests exécutés par Build.
+  validation HACS sur la référence publique. La revue indépendante de cette
+  version a porté sur Recorder, sans rejouer les tests.
 - Isolated qualification: Core 2026.11.1 and 2026.11.3 backend, pure tests
   on Python 3.13.5 and 3.14.10, Chromium EN/FR on the official HA image
   runtime and official Hassfest. No full Container test or HACS validation
-  of the public ref. The live Recorder incident at 999 pages is unexplained.
-  Final independent Recorder follow-up was read-only; Build ran the tests.
+  of the public ref. The independent review for that version focused on
+  Recorder and did not rerun tests.
 
 ## 0.1.0-alpha.3
 
@@ -41,8 +80,8 @@
   être reconnus. Les nouveaux rapports pertinents rétablissent la disponibilité
   sans assouplir la fraîcheur ni requalifier les observations historiques.
   Les diagnostics distinguent les refus par type, taille et complexité.
-  Les 13 250 refus signalés lors du pilote ne sont ni tous attribuables à une
-  même cause, ni un décompte de données perdues.
+  Les refus observés n’ont pas tous la même cause établie et ne constituent
+  pas un décompte des données perdues.
 - « Reconfigurer » affiche les noms d’entité actuels et conserve les références
   stables. Tout ajout ou remplacement demande une confirmation distincte.
   Une sélection ambiguë impose de rouvrir le formulaire ; un ancien envoi
@@ -58,8 +97,8 @@
 - Home Assistant events serialized by WebSocket can now be recognized.
   Relevant new reports restore availability without relaxing freshness or
   reclassifying historical observations. Diagnostics distinguish type, size,
-  and complexity rejections. The 13,250 pilot rejections cannot all be
-  attributed to the same cause and are not a count of lost data.
+  and complexity rejections. The observed rejections cannot all be
+  assigned a common cause and do not measure data loss.
 - Reconfigure shows current entity IDs while retaining stable references.
   Adding or replacing a source requires a separate confirmation. Ambiguous
   selections require reopening the form; replaying an old submission neither

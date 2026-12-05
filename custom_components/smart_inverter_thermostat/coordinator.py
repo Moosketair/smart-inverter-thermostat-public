@@ -3,7 +3,7 @@
 import logging
 from collections import Counter, OrderedDict
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -67,6 +67,17 @@ HEATER_EVENT_LIMIT = 128
 type SITConfigEntry = ConfigEntry[ObservationCoordinator]
 
 
+@dataclass(frozen=True, slots=True)
+class RelevantReport:
+    """One runtime HA proof and the value it actually described."""
+
+    at: datetime
+    signature: tuple
+    unit: str | None
+    kind: str
+    state_updated: datetime
+
+
 class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
     """Keep only the latest view; never request device refresh or actuation."""
 
@@ -108,9 +119,9 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
         self.policy_since: dict[str, datetime] = {}
         self._configuration = self._reload_settings(entry)
         self._instance_title = entry.title
-        self._reports: dict[str, tuple[datetime, tuple]] = {}
+        self._reports: dict[str, RelevantReport] = {}
         self._future_view_exclusions: dict[str, datetime] = {}
-        self.last_reports: dict[str, datetime] = {}
+        self.last_reports: dict[str, RelevantReport] = {}
         self.last_values: dict[str, tuple] = {}
         self._age_deadline: datetime | None = None
         self._unsub_age: Callable[[], None] | None = None
@@ -157,6 +168,11 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
 
     def field_for_role(self, role: str) -> str:
         return self.role_fields[role]
+
+    def report_evidence(self, role: str, sample: Sample) -> str:
+        """Only describe the applicable proof, never a former value's proof."""
+        proof = self._reports.get(role)
+        return proof.kind if proof and proof.at == sample.reported_at else "none"
 
     def meter_owner(self, field):
         return (
@@ -357,6 +373,10 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
     @property
     def health_status(self) -> str:
         """Assess selected sources, not unsupported optional climate attributes."""
+        return self.health_status_for(self.data)
+
+    def health_status_for(self, samples: dict[str, Sample]) -> str:
+        """Evaluate the same policy for a view computed at a different time."""
         if self.subscription_error or not self.last_update_success:
             return "subscription_error"
         required = {
@@ -365,9 +385,9 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             "group_power",
             "outdoor",
             "reference",
-        } & self.data.keys()
+        } & samples.keys()
         if any(
-            not self.data[key].displayable or self.data[key].assumed_state is True
+            not samples[key].displayable or samples[key].assumed_state is True
             for key in required
         ):
             return "degraded"
@@ -724,15 +744,14 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
             )
             if boundary_write:
                 boundary_writes.add(field)
-            elif event.time_fired == self._identity_epochs[field][1] and (
-                state is not None
-                or self.delivery_guard.excludes(field, event.time_fired)
-            ):
-                # The boundary proof belongs to the event, not to individual
-                # roles. A secondary quality transition cannot survive a replay.
-                # An unremembered native late removal still documents a gap.
-                continue
-            if latest and report > floor:
+            ambiguous_boundary = not boundary_write and (
+                event.time_fired == self._identity_epochs[field][1]
+                and (
+                    state is not None
+                    or self.delivery_guard.excludes(field, event.time_fired)
+                )
+            )
+            if not ambiguous_boundary and latest and report > floor:
                 # Once the source advances, do not accept a later clock rollback
                 # as a continuation of the opening instant.
                 self._binding_witnesses[field] = None
@@ -756,6 +775,30 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 previous = before[role]
                 signature = self._signature(state, sample, role)
                 old_signature = self._signature(old, previous, role)
+                proof = self._reports.get(role)
+                if (
+                    not repeated
+                    and proof is not None
+                    and old is not None
+                    and old.last_updated is proof.state_updated
+                    and floor <= event.time_fired <= now
+                    and proof.at <= (report or event.time_fired) <= event.time_fired
+                ):
+                    if state is None or restored or signature != proof.signature:
+                        self._reports.pop(role)
+                    else:
+                        # Follow native State ancestry across an unrelated
+                        # write, even before a queued successor's callback.
+                        # The proof date is unchanged and a replay does not
+                        # move this witness backwards.
+                        self._reports[role] = replace(
+                            proof, state_updated=state.last_updated
+                        )
+                if ambiguous_boundary:
+                    # A witnessed break can retire runtime evidence, but an
+                    # ambiguous boundary must not produce an occurrence (even
+                    # a secondary quality transition) in the history.
+                    continue
                 comparable = previous.value is not None and not old_restored
                 last = self.last_values.get(role) if current else None
                 has_value = sample.value is not None and not restored
@@ -772,13 +815,12 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                         and previous.setting_support != sample.setting_support
                         and comparable
                     )
-                    # Reappearance alone is not proof of a new value. An actual
-                    # changed value after a gap needs a comparable prior value.
+                    # Appearance alone is not proof, even when no previous
+                    # State or valid cache was visible to this observer.
                     or (
                         not comparable
                         and (
-                            (old is None and last is None)
-                            or (
+                            (
                                 optional_setting
                                 and last is None
                                 and not old_restored
@@ -786,6 +828,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                             )
                             or (
                                 last is not None
+                                and not old_restored
                                 and (
                                     old is None
                                     or role_value(old, role) != role_value(state, role)
@@ -799,7 +842,7 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 if relevant and report is not None:
                     selected[role] = sample.with_report(report, age)
                     prior_report = self.last_reports.get(role)
-                    if not latest:
+                    if not latest or report is not state.last_reported:
                         decision = "not_current"
                     elif not (
                         boundary_write or floor < report <= event.time_fired <= now
@@ -812,12 +855,18 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                         decision = "policy_excluded"
                     elif self.delivery_guard.excludes(field, event.time_fired):
                         decision = "guard_excluded"
-                    elif prior_report is not None and report < prior_report:
+                    elif prior_report is not None and report < prior_report.at:
                         decision = "out_of_order"
                     else:
                         decision = "applied"
-                        self._reports[role] = (report, signature)
-                        self.last_reports[role] = report
+                        proof = RelevantReport(
+                            report,
+                            signature,
+                            sample.unit,
+                            "ha_identical_write" if exact else "ha_relevant_change",
+                            state.last_updated,
+                        )
+                        self._reports[role] = self.last_reports[role] = proof
                     self._count_report(role, decision)
                 elif not repeated and (
                     role in new_roles
@@ -826,8 +875,6 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                     or old_signature != signature
                 ):
                     selected[role] = sample
-                    if latest:
-                        self._reports.pop(role, None)
         return result, boundary_writes
 
     def _count_report(self, role, decision):
@@ -983,14 +1030,17 @@ class ObservationCoordinator(DataUpdateCoordinator[dict[str, Sample]]):
                 known = self._reports.get(role)
                 signature = self._signature(state, sample, role)
                 if (
-                    known is not None
-                    and not restored
-                    and sample.value is not None
-                    and known[1] == signature
+                    state is None
+                    or restored
+                    or sample.value is None
+                    or (known is not None and known.signature != signature)
                 ):
-                    sample = sample.with_report(known[0], age)
-                else:
                     self._reports.pop(role, None)
+                elif known is not None and known.state_updated is state.last_updated:
+                    # Equality of value and clock is insufficient after an
+                    # unwitnessed State replacement. In-order unrelated writes
+                    # can advance the lineage without advancing the proof.
+                    sample = sample.with_report(known.at, age)
                 if sample.value is not None and not restored:
                     self.last_values[role] = (
                         sample.value,

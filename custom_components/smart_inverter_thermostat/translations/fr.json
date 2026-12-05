@@ -68,7 +68,7 @@
       "heater_ages": {"title": "Âge maximal des rapports HA (secondes)", "data": {"heater_temperature": "Température locale dédiée", "heater_power": "Puissance électrique dédiée", "heater_state": "État marche/arrêt déclaré", "heater_mode": "Mode HVAC demandé", "heater_activity": "Activité HVAC déclarée"}},
       "freshness": {
         "title": "Fraîcheur des sources",
-        "description": "Définissez l’âge maximal d’un rapport Home Assistant pertinent pour chaque source configurée (60 à 86400 secondes). Ces réglages ne prouvent ni la date d’une mesure physique ni le bon fonctionnement d’un appareil. Ils s’appliquent immédiatement, sans changer les sources ni réécrire l’historique.",
+        "description": "Définissez l’âge maximal d’un rapport Home Assistant pertinent pour chaque source configurée (60 à 86400 secondes). Après expiration, les températures ambiante et extérieure peuvent encore afficher la dernière valeur connue, à titre indicatif. Un rapport Home Assistant ne prouve pas une nouvelle mesure physique. Ces réglages s’appliquent immédiatement, sans changer les sources ni réécrire l’historique.",
         "data": {
           "climate_entity": "PAC native (secondes)",
           "room_temperature_entity": "Température ambiante (secondes)",
@@ -232,12 +232,38 @@
       "fan_mode": {"name": "Mode de ventilation déclaré"},
       "swing_mode": {"name": "Mode de balayage déclaré"},
       "swing_horizontal_mode": {"name": "Mode de balayage horizontal déclaré"},
-      "room": {"name": "Température ambiante observée"},
+      "room": {"name": "Température ambiante observée", "state_attributes": {
+        "reported_at": {"name": "Dernier rapport Home Assistant applicable"},
+        "reading_status": {"name": "Qualité de la donnée", "state": {
+          "recent_ha_report": "Rapport Home Assistant récent",
+          "last_known": "Dernière valeur connue (rapport trop ancien)",
+          "no_report": "Valeur disponible, aucun rapport qualifié",
+          "assumed": "Valeur supposée par la source",
+          "unavailable": "Source indisponible",
+          "invalid": "Valeur invalide",
+          "identity_uncertain": "Identité de la source non vérifiée",
+          "restored": "État restauré, aucun rapport qualifié",
+          "missing": "Aucune valeur"
+        }}
+      }},
       "setpoint": {"name": "Consigne PAC observée"},
       "target_low": {"name": "Consigne basse observée"},
       "target_high": {"name": "Consigne haute observée"},
       "internal": {"name": "Température interne PAC"},
-      "outdoor": {"name": "Température extérieure observée"},
+      "outdoor": {"name": "Température extérieure observée", "state_attributes": {
+        "reported_at": {"name": "Dernier rapport Home Assistant applicable"},
+        "reading_status": {"name": "Qualité de la donnée", "state": {
+          "recent_ha_report": "Rapport Home Assistant récent",
+          "last_known": "Dernière valeur connue (rapport trop ancien)",
+          "no_report": "Valeur disponible, aucun rapport qualifié",
+          "assumed": "Valeur supposée par la source",
+          "unavailable": "Source indisponible",
+          "invalid": "Valeur invalide",
+          "identity_uncertain": "Identité de la source non vérifiée",
+          "restored": "État restauré, aucun rapport qualifié",
+          "missing": "Aucune valeur"
+        }}
+      }},
       "reference": {"name": "Température souhaitée par l’utilisateur"},
       "group_power": {"name": "Puissance électrique du groupe extérieur"}
     }

@@ -6,7 +6,7 @@
 
 ## Français
 
-**`0.1.0-alpha.4` — version expérimentale, exclusivement passive.** Malgré son
+**`0.1.0-alpha.5` — version expérimentale, exclusivement passive.** Malgré son
 nom, cette version observe votre PAC air/air inverter ; elle ne la pilote pas.
 Elle ne régule pas, n'apprend pas et n'envoie aucune commande aux équipements,
 même en cas de panne ou lors du retrait. Elle lit les états Home Assistant (HA)
@@ -43,9 +43,17 @@ l'intégration. Ne pas installer sur une instance de production.
   chauffages ne sont reconstitués depuis Recorder. Ne pas additionner brut,
   agrégats et transitions. Aucune utilisation de l’humidité.
 
+### Fraîcheur, disponibilité et contexte
+
+Une température ambiante ou extérieure disponible peut rester visible comme
+dernière valeur connue, sans preuve fraîche ni couverture historique. Les
+autres signaux gardent leurs propres règles ; les seuils restent réglables par
+source. Une écriture HA ne date pas la mesure physique. Une source
+indisponible reste indisponible. Aucun changement de Zigbee2MQTT n’est requis.
+
 ### Validations et limites
 
-Backend qualifié sur **Core 2026.11.1 et 2026.11.3 / Python 3.14.10** avec données synthétiques ; tests purs Python 3.13.5 et 3.14.10. Chromium FR/EN validé avec le runtime extrait de l’image HA officielle, et Hassfest officiel passé. Pas d’essai Container complet, de validation HACS sur la référence publique, d’installation Marketplace de bout en bout ni d’essai sur de vrais équipements. Un incident Recorder à 999 pages reste non attribué. Le dernier contre-audit indépendant portait uniquement sur Recorder et n’a pas rejoué les tests. Les objectifs de rétention ne sont pas des garanties.
+Qualification synthétique : Core 2026.11.1 et 2026.11.3 (fixtures 2026.11.1) ; Python 3.13.5 et 3.14.10 pour les tests purs. Mise à niveau à froid, Chromium FR/EN sur runtime officiel extrait et Hassfest vérifiés. Pas d’essai Container complet, de validation HACS de la référence publique ni de recette réelle de cette alpha.
 
 ### Installation depuis une source personnalisée
 
@@ -65,17 +73,22 @@ Ne pas modifier les thermostats ou automatisations existants.
    d’installer. Sans release GitHub, le Marketplace installe depuis la branche
    par défaut et peut afficher un hash ; vérifier soi-même le minimum HA.
    Suivre la réparation de redémarrage si elle apparaît.
-5. Dans **Paramètres → Appareils et services → Entrées d’aide**, créer
-   **Smart Inverter Thermostat**. C’est une entrée d’aide (`helper`), pas une
-   entrée de la liste principale Intégrations. Pour gérer une entrée existante,
-   partir de son service dans **Appareils**, ou ouvrir
-   `/config/integrations/integration/smart_inverter_thermostat` dans votre HA.
+5. Dans **Paramètres → Appareils et services → Intégrations**, choisir
+   **Ajouter une intégration**, puis **Smart Inverter Thermostat**. Les
+   entrées existantes passent des aides aux intégrations sans être recréées.
    Pour un premier essai, laisser l’historique désactivé.
 
 Le dépôt est destiné à l’ajout par lien ; aucune candidature au catalogue
 officiel avant la V1.0. Une première installation sur une instance réelle,
 si elle est autorisée séparément, est un pilote progressif effectué manuellement
 par le responsable, après sauvegarde. Ce guide ne l’autorise pas.
+
+### Mise à jour depuis alpha.4
+
+Faire une sauvegarde froide du code, de la configuration, des registres et
+du stockage SQLite SIT. Mettre à jour sans recréer l’entrée ; vérifier les
+identifiants, l’historique et la tuile Intégrations. Pour revenir en arrière,
+restaurer ensemble les fichiers du même point de sauvegarde.
 
 ### Mise à jour depuis alpha.3 et retour arrière
 
@@ -121,7 +134,7 @@ alpha.2, sans fusion avec l’état alpha.3. Ne pas purger Recorder.
 
 ## English
 
-**`0.1.0-alpha.4` — experimental and strictly passive.** Despite the name, this
+**`0.1.0-alpha.5` — experimental and strictly passive.** Despite the name, this
 version observes your inverter air-to-air heat pump; it does not control it.
 It does not regulate, learn, or send equipment commands, even on failure or
 removal. It reads Home Assistant (HA) states and exposes its own sensors and
@@ -155,9 +168,17 @@ production instance.
   heaters are backfilled from Recorder. Do not add raw, aggregate and
   transition records together. Humidity is not used.
 
+### Freshness, availability and context
+
+Available room and outdoor temperatures may remain visible as last known
+values without fresh evidence or historical coverage. Other signals keep
+their own policies, and thresholds remain configurable per source. An HA
+write is not a physical measurement timestamp. Unavailable sources stay
+unavailable. No Zigbee2MQTT changes are required.
+
 ### Validation and limitations
 
-Backend qualified on **Core 2026.11.1 and 2026.11.3 / Python 3.14.10** with synthetic data; pure tests on Python 3.13.5 and 3.14.10. EN/FR Chromium tested with the runtime extracted from the official HA image, and official Hassfest passed. No full Container test, HACS validation on the public ref, end-to-end Marketplace installation test, or real equipment test. A Recorder incident at 999 pages is unexplained. The final independent follow-up covered only Recorder and did not rerun tests. Retention targets are not guarantees.
+Synthetic qualification: Core 2026.11.1 and 2026.11.3 (2026.11.1 fixtures); Python 3.13.5 and 3.14.10 for pure tests. Cold upgrade, EN/FR Chromium on the extracted official runtime, and Hassfest were checked. No full Container test, HACS validation of the public ref, or real equipment acceptance test for this alpha.
 
 ### Install from a custom repository
 
@@ -177,16 +198,21 @@ automations unchanged.
    installing. Without a GitHub release, the Marketplace installs from the
    default branch and may show a commit hash; check the HA minimum yourself.
    Follow the restart repair if shown.
-5. Go to **Settings → Devices & services → Helpers** and create
-   **Smart Inverter Thermostat**. It is a `helper`, not listed on the main
-   Integrations dashboard. Manage existing entries from the SIT service under
-   **Devices** or open `/config/integrations/integration/smart_inverter_thermostat`
-   in your HA. Leave history off on a first trial.
+5. Under **Settings → Devices & services → Integrations**, select
+   **Add integration**, then **Smart Inverter Thermostat**. Existing entries
+   move from Helpers to Integrations without being recreated. Leave history
+   off on a first trial.
 
 The repository is meant to be added from a link. No submission to the official
 catalog before V1.0. Any first installation on a real instance is a gradual
 pilot, performed manually by the maintainer after a backup and separate
 approval. This guide does not authorize it.
+
+### Upgrade from alpha.4
+
+Take a cold backup of the code, configuration, registries and SIT SQLite
+store. Upgrade without recreating the entry; verify identifiers, history and
+the Integrations tile. To roll back, restore the files from the same backup.
 
 ### Upgrade from alpha.3 and roll back
 

@@ -18,6 +18,7 @@ from .airflow import AIRFLOW_ROLES, MODE_OPTIONS
 from .const import DOMAIN
 from .coordinator import ObservationCoordinator, SITConfigEntry
 from .ha_adapter import discovered_airflow
+from .source_trust import source_view
 
 DESCRIPTIONS = (
     SensorEntityDescription(
@@ -145,6 +146,7 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
         role = self.entity_description.key
         return (
             self.coordinator.data[role],
+            self.coordinator.report_evidence(role, self.coordinator.data[role]),
             self.coordinator.last_update_success,
             self.coordinator.data[MODE_OPTIONS[role]] if role in MODE_OPTIONS else None,
         )
@@ -162,18 +164,19 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
         """Expose qualified readings or current declared settings, separately."""
         if self.entity_description.key == "source_health":
             return True
-        return (
-            super().available
-            and self.coordinator.data[self.entity_description.key].displayable
-        )
+        return super().available and self._view.value is not None
+
+    @property
+    def _view(self):
+        role = self.entity_description.key
+        return source_view(role, self.coordinator.data[role])
 
     @property
     def native_value(self) -> float | str | None:
-        """Return only usable observations, never synthesize a zero."""
+        """Return a contextual display value, never synthesize a zero."""
         if self.entity_description.key == "source_health":
             return self.coordinator.health_status
-        sample = self.coordinator.data[self.entity_description.key]
-        return sample.value if sample.displayable else None
+        return self._view.value
 
     @property
     def capability_attributes(self) -> dict[str, Any] | None:
@@ -204,6 +207,7 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
                         for name, value in sample.health().items()
                         if name != "reported_at"
                     }
+                    | {"reading_status": source_view(key, sample).status.value}
                     for key, sample in self.coordinator.data.items()
                     if key not in self.coordinator.heaters and key not in AIRFLOW_ROLES
                 },
@@ -215,9 +219,12 @@ class ObservationSensor(CoordinatorEntity[ObservationCoordinator], SensorEntity)
                     if key not in self.coordinator.heaters
                 },
             }
-        sample = self.coordinator.data[self.entity_description.key]
+        role = self.entity_description.key
+        sample = self.coordinator.data[role]
         return {
             **sample.health(),
+            "reading_status": self._view.status.value,
+            "report_evidence": self.coordinator.report_evidence(role, sample),
             "scope": "outdoor_group"
             if self.entity_description.key == "group_power"
             else "observation",

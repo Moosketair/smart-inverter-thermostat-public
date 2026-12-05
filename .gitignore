@@ -34,6 +34,7 @@
 !/custom_components/smart_inverter_thermostat/observation.py
 !/custom_components/smart_inverter_thermostat/recorder_import.py
 !/custom_components/smart_inverter_thermostat/sensor.py
+!/custom_components/smart_inverter_thermostat/source_trust.py
 !/custom_components/smart_inverter_thermostat/translations/
 /custom_components/smart_inverter_thermostat/translations/*
 !/custom_components/smart_inverter_thermostat/translations/en.json

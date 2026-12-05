@@ -10,9 +10,9 @@
   ],
   "config_flow": true,
   "documentation": "https://github.com/Moosketair/smart-inverter-thermostat-public",
-  "integration_type": "helper",
+  "integration_type": "service",
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/Moosketair/smart-inverter-thermostat-public/issues",
   "requirements": [],
-  "version": "0.1.0-alpha.4"
+  "version": "0.1.0-alpha.5"
 }
