@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from time import monotonic
 
 from homeassistant.core import callback, valid_entity_id
 from homeassistant.helpers.event import async_track_time_interval
@@ -26,10 +27,17 @@ from .history import (
     historical,
     utc,
 )
-from .history_store import MAX_BATCH, HistoryStore, StorageError, failure_category
+from .history_store import (
+    MAX_BATCH,
+    ExportSnapshot,
+    HistoryStore,
+    StorageError,
+    failure_category,
+)
 from .observation import Sample, SourceIdentity
 
 QUEUE_LIMIT = 2048
+EXPORT_COPY_SECONDS = 2
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -788,7 +796,7 @@ class HistoryRuntime:
         abandoned,
         storage_entries=1,
     ):
-        """Hold the writer gate only for a read transaction, never for compression."""
+        """Release the live writer gate before querying or compressing ZIP rows."""
         from . import history_archive as archive_module
         from .history_export import (
             ExportContinuityError,
@@ -804,19 +812,25 @@ class HistoryRuntime:
                 raise ExportContinuityError("export_interrupted")
             self.require_writable()
 
-        async def read_history(function, *args):
-            # The existing write gate closes on evidence of an invalid SQLite
-            # projection. Resource, continuity and spool failures are not such
-            # evidence. Call this only while holding the runtime lock.
+        async def read_history(function, *args, capturing=False):
             try:
                 return await self._job(function, *args)
             except (ExportContinuityError, ExportLimitError):
                 raise
             except (StorageError, sqlite3.Error, OSError, ValueError) as error:
-                self._storage_failure("read_error", error)
+                if capturing:
+                    self._storage_failure("read_error", error)
+                else:
+                    async with self.lock:
+                        # The HTTP connection is not part of storage validity.
+                        # Do not overwrite the state of a stopped runtime or
+                        # a more recent failure on the live writer.
+                        if not self.closed and self.status["state"] == "ok":
+                            self._storage_failure("read_error", error)
                 raise StorageError("read_error") from error
 
         archive = archive_module.HistoryArchive()
+        copy = ExportSnapshot()
         try:
             self.exporting = True
             try:
@@ -824,8 +838,11 @@ class HistoryRuntime:
                     async with self.lock:
                         check_live()
                         snapshot = await read_history(
-                            partial(self.store.export_snapshot, read_only=True),
+                            self.store.copy_export_snapshot,
+                            copy,
                             dt_util.utcnow(),
+                            min(archive.deadline, monotonic() + EXPORT_COPY_SECONDS),
+                            capturing=True,
                         )
                     session = ExportSession.from_snapshot(
                         start,
@@ -846,23 +863,24 @@ class HistoryRuntime:
                     )
                     cursor = None
                     for page in range(archive_module.ARCHIVE_PAGE_LIMIT):
-                        async with self.lock:
-                            check_live()
-                            items, gaps, cursor = await read_history(
-                                partial(
-                                    self.store.export_slice,
-                                    include_gaps=page == 0,
-                                    deadline=archive.deadline,
-                                    read_only=True,
-                                ),
-                                session,
-                                cursor,
-                            )
+                        check_live()
+                        items, gaps, cursor = await read_history(
+                            partial(
+                                self.store.export_slice,
+                                include_gaps=page == 0,
+                                deadline=archive.deadline,
+                                read_only=True,
+                                archive_snapshot=copy,
+                            ),
+                            session,
+                            cursor,
+                        )
                         await self._job(archive.append, session, items, gaps)
                         if cursor is None:
                             break
                     else:
                         raise ExportLimitError("export_row_limit")
+                    await self._job(copy.close)
                     size = await self._job(
                         partial(archive.finish, version=version, clock=clock), session
                     )
@@ -875,4 +893,7 @@ class HistoryRuntime:
                 self.exporting = False
             yield size, partial(self._job, archive.read)
         finally:
-            await self._job(archive.close)
+            try:
+                await self._job(copy.close)
+            finally:
+                await self._job(archive.close)

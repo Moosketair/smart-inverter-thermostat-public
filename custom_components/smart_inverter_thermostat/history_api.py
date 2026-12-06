@@ -47,8 +47,8 @@ _ARCHIVE_ERRORS = {
     ),
     "export_interrupted": (
         409,
-        "Export interrompu ou historique modifié. Aucune archive n’a été fournie ; relancez l’export.",
-        "Export interrupted or history changed. No archive was sent; start a new export.",
+        "Export interrompu avant le téléchargement. Aucune archive n’a été fournie ; relancez l’export.",
+        "Export interrupted before download. No archive was sent; start a new export.",
     ),
     "export_invalid_filter": (
         400,

@@ -1,5 +1,25 @@
 # Changelog / Journal des changements
 
+## 0.1.0-alpha.7
+
+### Français
+
+- Le ZIP capture un instantané SQLite cohérent en mémoire. La collecte
+  reprend après la capture et la rétention ne modifie plus le ZIP en cours.
+- Le fichier unique et les pages séparées restent disponibles. Aucune
+  migration, aucun moteur thermique ni pilotage.
+- L’instantané ajoute une consommation temporaire de RAM. Prévoir une
+  marge suffisante sur l’hôte ; les limites d’export restent applicables.
+
+### English
+
+- ZIP captures a consistent in-memory SQLite snapshot. Collection resumes
+  after capture, and retention no longer changes the ZIP being generated.
+- Single-file and paginated downloads remain available. No migration,
+  thermal engine or equipment control.
+- The snapshot temporarily uses additional RAM. Allow enough host
+  headroom; export resource limits still apply.
+
 ## 0.1.0-alpha.6
 
 ### Français

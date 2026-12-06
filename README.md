@@ -6,7 +6,7 @@
 
 ## Français
 
-**`0.1.0-alpha.6` — version expérimentale, exclusivement passive.** Malgré son
+**`0.1.0-alpha.7` — version expérimentale, exclusivement passive.** Malgré son
 nom, cette version observe votre PAC air/air inverter ; elle ne la pilote pas.
 Elle ne régule pas, n'apprend pas et n'envoie aucune commande aux équipements,
 même en cas de panne ou lors du retrait. Elle lit les états Home Assistant (HA)
@@ -101,9 +101,11 @@ et choisir JSON ou CSV. La période peut couvrir **tout l’historique
 disponible**. Un seul téléchargement, avec découpage interne automatique
 et manifeste SHA‑256. Le fichier unique (8 000 lignes, 8 Mio, 15 s) et les
 pages séparées restent disponibles. Le ZIP nécessite un volume Linux qui
-gère `O_TMPFILE`, avec assez d’espace et d’inodes libres. Si l’historique
-change entre les lectures, relancer l’export. « Complet » ne signifie pas
-couverture continue ; ne pas partager le lien signé.
+gère `O_TMPFILE`, avec assez d’espace et d’inodes libres. Un instantané
+cohérent en mémoire isole le ZIP des nouvelles écritures et de la rétention.
+Prévoir de la RAM pour la copie (jusqu’à 128 Mio de pages SQLite, plus les
+surcoûts et tampons). Les limites d’export restent applicables. « Complet »
+ne signifie pas couverture continue ; ne pas partager le lien signé.
 
 ### Mise à jour depuis alpha.2
 
@@ -143,7 +145,7 @@ alpha.2, sans fusion avec l’état alpha.3. Ne pas purger Recorder.
 
 ## English
 
-**`0.1.0-alpha.6` — experimental and strictly passive.** Despite the name, this
+**`0.1.0-alpha.7` — experimental and strictly passive.** Despite the name, this
 version observes your inverter air-to-air heat pump; it does not control it.
 It does not regulate, learn, or send equipment commands, even on failure or
 removal. It reads Home Assistant (HA) states and exposes its own sensors and
@@ -234,8 +236,11 @@ or CSV. You can select **all available history**. One download contains
 automatically split files and a SHA‑256 manifest. Single-file export
 (8,000 rows, 8 MiB, 15 s) and separate pages are still available. ZIP
 requires a Linux filesystem that supports `O_TMPFILE`, with sufficient disk
-space and free inodes. If history changes between reads, start a new export.
-Completeness does not mean continuous coverage. Do not share signed links.
+space and free inodes. A consistent in-memory snapshot isolates the ZIP
+from new writes and retention. Allow additional RAM for the snapshot
+(up to 128 MiB of SQLite pages, plus overhead and buffers). Export resource
+limits still apply. Completeness does not mean continuous coverage.
+Do not share signed links.
 
 ### Update from alpha.2
 

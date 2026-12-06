@@ -6,7 +6,7 @@ import json
 import math
 import sqlite3
 import stat
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -40,6 +40,19 @@ _AIRFLOW_SQL = ",".join(f"'{role}'" for role in AIRFLOW_ROLES)
 
 class StorageError(Exception):
     """Safe status code, never a path or backend exception."""
+
+
+class ExportSnapshot:
+    """Private SQLite backup. The runtime serializes all executor access."""
+
+    def __init__(self):
+        self.connection = None
+        self.size = 0
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
 
 
 def failure_category(error):
@@ -1272,7 +1285,7 @@ class HistoryStore:
             raise StorageError("read_error") from error
 
     @contextmanager
-    def _export_connection(self, read_only):
+    def _export_connection(self, read_only, *, timeout=2):
         if not read_only:
             with self._connect() as db:
                 yield db
@@ -1280,7 +1293,7 @@ class HistoryStore:
         self._ownership()
         with closing(
             sqlite3.connect(
-                self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2
+                self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=timeout
             )
         ) as db:
             db.execute("PRAGMA temp_store=MEMORY")
@@ -1291,34 +1304,91 @@ class HistoryStore:
     def export_snapshot(self, now, *, read_only=False):
         """Caller serializes writers. No connection survives this method."""
         with self._export_connection(read_only) as db:
-            if (
-                db.execute("SELECT count(*) FROM observations").fetchone()[0]
-                != db.execute("SELECT count(*) FROM observation_tags").fetchone()[0]
+            return self._export_metadata(db, now)
+
+    def _export_metadata(self, db, now):
+        if (
+            db.execute("SELECT count(*) FROM observations").fetchone()[0]
+            != db.execute("SELECT count(*) FROM observation_tags").fetchone()[0]
+        ):
+            raise StorageError("raw_tag_mismatch")
+        revision = db.execute(
+            "SELECT value FROM metadata WHERE key='history_revision'"
+        ).fetchone()
+        evicted = db.execute(
+            "SELECT value FROM metadata WHERE key='gap_details_evicted'"
+        ).fetchone()
+        return {
+            "revision": int(revision[0]) if revision else 0,
+            "upper": {
+                table: db.execute(
+                    f"SELECT coalesce(max({column}),0) FROM {table}"
+                ).fetchone()[0]
+                for table, column in (
+                    ("observations", "seq"),
+                    ("aggregates", "seq"),
+                    ("transitions", "seq"),
+                    ("discontinuities", "rowid"),
+                )
+            },
+            "snapshot_at": utc(now),
+            "retention_cutoff": utc(now - timedelta(days=self.retention_days)),
+            "gap_details_evicted": int(evicted[0]) if evicted else 0,
+        }
+
+    def copy_export_snapshot(self, target, now, deadline):
+        """Caller holds the writer gate only for a bounded, read-only SQLite backup."""
+        from time import monotonic
+
+        from .history_export import ExportLimitError
+
+        def expired():
+            return monotonic() >= deadline
+
+        def progress(status, remaining, total):
+            code = status & 255
+            # Backup reports even terminal SQLite errors to this callback.
+            # Let sqlite3 raise them; a deadline cannot hide corruption.
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (
+                code in (sqlite3.SQLITE_OK, sqlite3.SQLITE_DONE) and expired()
             ):
-                raise StorageError("raw_tag_mismatch")
-            revision = db.execute(
-                "SELECT value FROM metadata WHERE key='history_revision'"
-            ).fetchone()
-            evicted = db.execute(
-                "SELECT value FROM metadata WHERE key='gap_details_evicted'"
-            ).fetchone()
-            return {
-                "revision": int(revision[0]) if revision else 0,
-                "upper": {
-                    table: db.execute(
-                        f"SELECT coalesce(max({column}),0) FROM {table}"
-                    ).fetchone()[0]
-                    for table, column in (
-                        ("observations", "seq"),
-                        ("aggregates", "seq"),
-                        ("transitions", "seq"),
-                        ("discontinuities", "rowid"),
-                    )
-                },
-                "snapshot_at": utc(now),
-                "retention_cutoff": utc(now - timedelta(days=self.retention_days)),
-                "gap_details_evicted": int(evicted[0]) if evicted else 0,
-            }
+                raise ExportLimitError("export_time_limit")
+
+        try:
+            if expired():
+                raise ExportLimitError("export_time_limit")
+            with self._export_connection(True, timeout=0) as source:
+                source.set_progress_handler(expired, 1000)
+                metadata = self._export_metadata(source, now)
+                page_size = source.execute("PRAGMA page_size").fetchone()[0]
+                pages = source.execute("PRAGMA page_count").fetchone()[0]
+                if page_size != 4096 or pages * page_size > self.max_bytes:
+                    raise ExportLimitError("export_size_limit")
+                if source.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                    raise StorageError("incompatible_schema")
+                # This handle is used sequentially by HA executor jobs, which
+                # may run on different workers. Never retain a live DB reader.
+                copy = target.connection = sqlite3.connect(
+                    ":memory:", check_same_thread=False
+                )
+                copy.execute(f"PRAGMA max_page_count={self.max_bytes // page_size}")
+                copy.execute("PRAGMA temp_store=MEMORY")
+                copy.execute("PRAGMA cache_size=-2048")
+                source.backup(copy, pages=128, progress=progress, sleep=0)
+                copy.execute("PRAGMA query_only=ON")
+                target.size = pages * page_size
+                return metadata
+        except MemoryError as error:
+            raise ExportLimitError("export_size_limit") from error
+        except sqlite3.Error as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 255
+            if code in (sqlite3.SQLITE_FULL, sqlite3.SQLITE_NOMEM):
+                raise ExportLimitError("export_size_limit") from error
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (
+                code == sqlite3.SQLITE_INTERRUPT and expired()
+            ):
+                raise ExportLimitError("export_time_limit") from error
+            raise
 
     def export_page(self, session, cursor=None):
         from .history_export import ExportLimitError
@@ -1342,7 +1412,14 @@ class HistoryStore:
             raise StorageError("read_error") from error
 
     def export_slice(
-        self, session, cursor=None, *, include_gaps=True, deadline=None, read_only=False
+        self,
+        session,
+        cursor=None,
+        *,
+        include_gaps=True,
+        deadline=None,
+        read_only=False,
+        archive_snapshot=None,
     ):
         from time import monotonic
 
@@ -1361,7 +1438,12 @@ class HistoryStore:
         try:
             if timed_out():
                 raise ExportLimitError("export_time_limit")
-            with self._export_connection(read_only) as db:
+            connection = (
+                nullcontext(archive_snapshot.connection)
+                if archive_snapshot is not None
+                else self._export_connection(read_only)
+            )
+            with connection as db:
                 if deadline is not None:
                     db.set_progress_handler(timed_out, 1000)
                 revision = db.execute(
@@ -1581,6 +1663,10 @@ class HistoryStore:
             if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT and timed_out():
                 raise ExportLimitError("export_time_limit") from error
             raise StorageError("read_error") from error
+        except MemoryError as error:
+            if archive_snapshot is not None:
+                raise ExportLimitError("export_size_limit") from error
+            raise
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
             raise StorageError("read_error") from error
 
