@@ -868,13 +868,15 @@ class HistoryOptionsFlow(OptionsFlow):
                 )
             except ExportPeriodError as error:
                 errors["base"] = "export_" + str(error)
-            delivery = user_input.get("delivery", "pages")
+            delivery = user_input.get("delivery", "archive")
+            clock = user_input.get("clock", "local")
             format = user_input.get("format", "json")
             roles = user_input.get("roles", sorted(ROLES))
             kinds = user_input.get("kinds", sorted(KINDS))
             if (
                 format not in ("csv", "json")
-                or delivery not in ("single_file", "pages")
+                or delivery not in ("archive", "single_file", "pages")
+                or clock not in ("local", "utc")
                 or not isinstance(roles, list)
                 or not roles
                 or not all(isinstance(role, str) for role in roles)
@@ -887,11 +889,15 @@ class HistoryOptionsFlow(OptionsFlow):
                 errors["base"] = "export_invalid_filter"
             if not errors:
                 # Only fixed keys and validated values can enter the signed href.
-                period_start = start.isoformat().replace("+00:00", "Z")
-                period_end = end.isoformat().replace("+00:00", "Z")
+                period = (
+                    "period=all"
+                    if start is None
+                    else f"start={start.isoformat().replace('+00:00', 'Z')}"
+                    f"&end={end.isoformat().replace('+00:00', 'Z')}"
+                )
                 url = (
                     f"/api/smart_inverter_thermostat/history/{self.config_entry.entry_id}"
-                    f"?start={period_start}&end={period_end}&format={format}"
+                    f"?{period}&format={format}"
                     f"&anonymize={'true' if user_input.get('anonymize', True) else 'false'}"
                     f"&relative={'true' if user_input.get('relative', True) else 'false'}"
                     f"&roles={','.join(sorted(set(roles)))}"
@@ -899,6 +905,18 @@ class HistoryOptionsFlow(OptionsFlow):
                 )
                 expiration = timedelta(minutes=2)
                 try:
+                    if delivery == "archive":
+                        return self.async_show_form(
+                            step_id="download_archive",
+                            description_placeholders={
+                                "download_url": async_sign_path(
+                                    self.hass,
+                                    f"{url}&archive=true&clock={clock}",
+                                    expiration,
+                                ),
+                            },
+                            data_schema=probatio.Schema({}),
+                        )
                     paged = async_sign_path(self.hass, url, expiration)
                     if delivery == "single_file":
                         return self.async_show_form(
@@ -925,7 +943,9 @@ class HistoryOptionsFlow(OptionsFlow):
                 key, description={"suggested_value": values.get(key, suggested)}
             ), selector.SelectSelector(
                 selector.SelectSelectorConfig(
-                    options=options, translation_key=f"export_{key}"
+                    options=options,
+                    mode=selector.SelectSelectorMode.LIST,
+                    translation_key=f"export_{key}",
                 )
             )
 
@@ -937,10 +957,12 @@ class HistoryOptionsFlow(OptionsFlow):
                 {
                     **dict(
                         (
-                            choices("period", [*PRESET_HOURS, "custom"], "24h"),
+                            choices("period", [*PRESET_HOURS, "all", "custom"], "24h"),
                             choices("clock", ["local", "utc"], "local"),
                             choices(
-                                "delivery", ["single_file", "pages"], "single_file"
+                                "delivery",
+                                ["archive", "single_file", "pages"],
+                                "archive",
                             ),
                         )
                     ),
@@ -1006,6 +1028,7 @@ class HistoryOptionsFlow(OptionsFlow):
         return self.async_abort(reason="export_done")
 
     async_step_download_file = async_step_download
+    async_step_download_archive = async_step_download
 
     async def async_step_delete_history(self, user_input=None):
         if not await self._admin():

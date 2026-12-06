@@ -19,6 +19,7 @@
 !/custom_components/smart_inverter_thermostat/ha_adapter.py
 !/custom_components/smart_inverter_thermostat/history.py
 !/custom_components/smart_inverter_thermostat/history_api.py
+!/custom_components/smart_inverter_thermostat/history_archive.py
 !/custom_components/smart_inverter_thermostat/history_export.py
 !/custom_components/smart_inverter_thermostat/history_retention.py
 !/custom_components/smart_inverter_thermostat/history_runtime.py

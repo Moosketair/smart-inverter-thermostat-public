@@ -1,5 +1,35 @@
 # Changelog / Journal des changements
 
+## 0.1.0-alpha.6
+
+### Français
+
+- **Configurer → Exporter les données** : un clic sur le lien de téléchargement
+  récupère un ZIP complet, désormais le mode par défaut. Choisir JSON ou CSV,
+  une période ou tout l’historique disponible. Le ZIP découpe automatiquement
+  les données et contient un manifeste avec compteurs et SHA‑256.
+- Le fichier unique et les pages séparées restent disponibles. La
+  pseudonymisation demeure activée par défaut, sans garantir l’anonymat.
+  Ne pas partager les liens signés.
+- Le ZIP exige un volume Linux compatible `O_TMPFILE`, assez d’espace et
+  d’inodes libres. Une modification concurrente de l’historique peut
+  nécessiter un nouvel essai. Complet ne signifie pas couverture continue.
+- Aucune migration, aucun moteur thermique ni pilotage. Préversion passive.
+
+### English
+
+- **Configure → Export data**: click the download link to get one complete
+  ZIP, now the default. Choose JSON or CSV, a date range or all available
+  history. Data files are split automatically; the manifest lists row
+  counts and SHA‑256 checksums.
+- Single file and separate pages remain available. Pseudonymization is
+  still enabled by default, but it does not guarantee anonymity. Do not
+  share signed links.
+- ZIP requires a Linux filesystem that supports `O_TMPFILE`, sufficient
+  disk space and free inodes. If concurrent changes invalidate the export,
+  start it again. Completeness does not mean continuous coverage.
+- No migration, thermal engine or control. Passive prerelease.
+
 ## 0.1.0-alpha.5
 
 ### Français

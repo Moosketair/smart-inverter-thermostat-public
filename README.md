@@ -6,7 +6,7 @@
 
 ## Français
 
-**`0.1.0-alpha.5` — version expérimentale, exclusivement passive.** Malgré son
+**`0.1.0-alpha.6` — version expérimentale, exclusivement passive.** Malgré son
 nom, cette version observe votre PAC air/air inverter ; elle ne la pilote pas.
 Elle ne régule pas, n'apprend pas et n'envoie aucune commande aux équipements,
 même en cas de panne ou lors du retrait. Elle lit les états Home Assistant (HA)
@@ -32,7 +32,7 @@ l'intégration. Ne pas installer sur une instance de production.
   nécessairement l’axe vertical.
 - Historique SQLite local désactivé par défaut : observations brutes et
   agrégats, rétention configurable et bornée par la capacité, import partiel
-  de Recorder en lecture seule et exports locaux CSV/JSON paginés. Les exports
+  de Recorder en lecture seule et exports locaux ZIP, CSV et JSON. Les exports
   pseudonymisés ne sont pas anonymes ; ne pas partager de lien signé ni de
   diagnostic brut. Recorder peut enregistrer les capteurs SIT selon les
   réglages HA, même lorsque l’historique SIT est désactivé.
@@ -53,7 +53,9 @@ indisponible reste indisponible. Aucun changement de Zigbee2MQTT n’est requis.
 
 ### Validations et limites
 
-Qualification synthétique : Core 2026.11.1 et 2026.11.3 (fixtures 2026.11.1) ; Python 3.13.5 et 3.14.10 pour les tests purs. Mise à niveau à froid, Chromium FR/EN sur runtime officiel extrait et Hassfest vérifiés. Pas d’essai Container complet, de validation HACS de la référence publique ni de recette réelle de cette alpha.
+Qualification sur données synthétiques : Core 2026.11.1 et 2026.11.3
+(fixtures 2026.11.1), tests purs sous Python 3.13.5 et 3.14.10 et recette
+Chromium FR/EN sur le runtime officiel extrait. Pas de recette sur équipement réel.
 
 ### Installation depuis une source personnalisée
 
@@ -83,7 +85,7 @@ officiel avant la V1.0. Une première installation sur une instance réelle,
 si elle est autorisée séparément, est un pilote progressif effectué manuellement
 par le responsable, après sauvegarde. Ce guide ne l’autorise pas.
 
-### Mise à jour depuis alpha.4
+### Mise à jour depuis alpha.5 ou alpha.4
 
 Faire une sauvegarde froide du code, de la configuration, des registres et
 du stockage SQLite SIT. Mettre à jour sans recréer l’entrée ; vérifier les
@@ -94,7 +96,14 @@ restaurer ensemble les fichiers du même point de sauvegarde.
 
 Arrêter HA sur le banc de test. Vérifier une sauvegarde froide du code alpha.3, de la configuration et des registres HA ainsi que de tout le stockage SQLite SIT, journaux présents compris. Remplacer le code du même domaine sans recréer l’entrée. Après redémarrage, vérifier les sources, l’historique et l’export avant tout autre changement. Pour revenir à alpha.3, arrêter HA et restaurer l’ensemble du même point de sauvegarde sans fusion ni purge Recorder. Le binaire alpha.3 ne reconnaît pas toute la nouvelle preuve de liaison alpha.4.
 
-L’export FR/EN propose des dates/heures et les raccourcis 1 h/24 h/7 j/30 j. Un fichier complet JSON/CSV est borné à 8 000 enregistrements, 8 Mio et 15 s de lecture/encodage : aucun fichier partiel, lien paginé en alternative. « Complet » ne signifie pas couverture continue.
+Dans **Configurer → Exporter les données**, garder le ZIP complet par défaut
+et choisir JSON ou CSV. La période peut couvrir **tout l’historique
+disponible**. Un seul téléchargement, avec découpage interne automatique
+et manifeste SHA‑256. Le fichier unique (8 000 lignes, 8 Mio, 15 s) et les
+pages séparées restent disponibles. Le ZIP nécessite un volume Linux qui
+gère `O_TMPFILE`, avec assez d’espace et d’inodes libres. Si l’historique
+change entre les lectures, relancer l’export. « Complet » ne signifie pas
+couverture continue ; ne pas partager le lien signé.
 
 ### Mise à jour depuis alpha.2
 
@@ -134,7 +143,7 @@ alpha.2, sans fusion avec l’état alpha.3. Ne pas purger Recorder.
 
 ## English
 
-**`0.1.0-alpha.5` — experimental and strictly passive.** Despite the name, this
+**`0.1.0-alpha.6` — experimental and strictly passive.** Despite the name, this
 version observes your inverter air-to-air heat pump; it does not control it.
 It does not regulate, learn, or send equipment commands, even on failure or
 removal. It reads Home Assistant (HA) states and exposes its own sensors and
@@ -158,7 +167,7 @@ production instance.
   Generic swing does not necessarily mean vertical swing.
 - Opt-in local SQLite history: raw observations and aggregates, configurable
   retention subject to capacity, partial read-only Recorder import, and
-  paginated local CSV/JSON exports. Pseudonymized exports are not anonymous.
+  local ZIP, CSV and JSON exports. Pseudonymized exports are not anonymous.
   Do not share signed links or raw diagnostics. HA Recorder may store SIT
   sensor states according to its configuration even with SIT history off.
 - Admin options for naming, freshness, heaters, retention, import summary and
@@ -178,7 +187,9 @@ unavailable. No Zigbee2MQTT changes are required.
 
 ### Validation and limitations
 
-Synthetic qualification: Core 2026.11.1 and 2026.11.3 (2026.11.1 fixtures); Python 3.13.5 and 3.14.10 for pure tests. Cold upgrade, EN/FR Chromium on the extracted official runtime, and Hassfest were checked. No full Container test, HACS validation of the public ref, or real equipment acceptance test for this alpha.
+Synthetic qualification: Core 2026.11.1 and 2026.11.3 (2026.11.1
+fixtures), pure tests under Python 3.13.5 and 3.14.10, and EN/FR Chromium on
+the extracted official runtime. No real equipment acceptance test.
 
 ### Install from a custom repository
 
@@ -208,7 +219,7 @@ catalog before V1.0. Any first installation on a real instance is a gradual
 pilot, performed manually by the maintainer after a backup and separate
 approval. This guide does not authorize it.
 
-### Upgrade from alpha.4
+### Upgrade from alpha.5 or alpha.4
 
 Take a cold backup of the code, configuration, registries and SIT SQLite
 store. Upgrade without recreating the entry; verify identifiers, history and
@@ -218,7 +229,13 @@ the Integrations tile. To roll back, restore the files from the same backup.
 
 Stop HA on the test bench. Verify a consistent cold backup of the alpha.3 code, HA configuration and registries, and the entire SIT SQLite store including any journals. Replace the code for the same domain without recreating the entry. After restart check the sources, history and an export before any other change. To roll back, stop HA and restore the whole backup without merging file sets or purging Recorder. Alpha.3 does not recognize all the new alpha.4 binding evidence.
 
-The EN/FR export offers date/time and 1 h/24 h/7 d/30 d shortcuts. A complete JSON/CSV file is limited to 8,000 records, 8 MiB and 15 seconds of reading/encoding. No partial file is sent; a paginated link is available instead. Completeness does not mean continuous coverage.
+In **Configure → Export data**, keep the default ZIP mode and choose JSON
+or CSV. You can select **all available history**. One download contains
+automatically split files and a SHA‑256 manifest. Single-file export
+(8,000 rows, 8 MiB, 15 s) and separate pages are still available. ZIP
+requires a Linux filesystem that supports `O_TMPFILE`, with sufficient disk
+space and free inodes. If history changes between reads, start a new export.
+Completeness does not mean continuous coverage. Do not share signed links.
 
 ### Update from alpha.2
 

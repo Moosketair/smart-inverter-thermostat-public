@@ -1271,9 +1271,26 @@ class HistoryStore:
         except (sqlite3.Error, OSError, ValueError, TypeError) as error:
             raise StorageError("read_error") from error
 
-    def export_snapshot(self, now):
+    @contextmanager
+    def _export_connection(self, read_only):
+        if not read_only:
+            with self._connect() as db:
+                yield db
+            return
+        self._ownership()
+        with closing(
+            sqlite3.connect(
+                self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2
+            )
+        ) as db:
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("PRAGMA cache_size=-2048")
+            db.execute("BEGIN")
+            yield db
+
+    def export_snapshot(self, now, *, read_only=False):
         """Caller serializes writers. No connection survives this method."""
-        with self._connect() as db:
+        with self._export_connection(read_only) as db:
             if (
                 db.execute("SELECT count(*) FROM observations").fetchone()[0]
                 != db.execute("SELECT count(*) FROM observation_tags").fetchone()[0]
@@ -1324,7 +1341,9 @@ class HistoryStore:
         except (ValueError, KeyError, TypeError) as error:
             raise StorageError("read_error") from error
 
-    def export_slice(self, session, cursor=None, *, include_gaps=True, deadline=None):
+    def export_slice(
+        self, session, cursor=None, *, include_gaps=True, deadline=None, read_only=False
+    ):
         from time import monotonic
 
         from .history_export import ExportContinuityError, ExportLimitError
@@ -1342,7 +1361,7 @@ class HistoryStore:
         try:
             if timed_out():
                 raise ExportLimitError("export_time_limit")
-            with self._connect() as db:
+            with self._export_connection(read_only) as db:
                 if deadline is not None:
                     db.set_progress_handler(timed_out, 1000)
                 revision = db.execute(
@@ -1354,10 +1373,24 @@ class HistoryStore:
                     raise ExportContinuityError("export_history_changed")
                 streams = []
                 if "raw" in session.kinds:
+                    # The archive does not run maintenance or flush pending data.
+                    # Apply the ordinary raw retention deadline at read time too.
+                    raw_retention = "AND t.received>=? " if read_only else ""
+                    raw_cutoff = (
+                        (
+                            retention.timestamp(
+                                retention.seconds(session.snapshot["snapshot_at"])
+                                - retention.RAW_SECONDS
+                            ),
+                        )
+                        if read_only
+                        else ()
+                    )
                     raw = db.execute(
                         "SELECT o.*,t.role,t.channel,t.bucket,t.window,t.received,t.state,t.valid_for FROM observations o JOIN observation_tags t USING(seq) "
                         f"WHERE t.role IN ({placeholders}) AND o.stamp>=? AND o.stamp<=? AND o.seq<=? "
                         "AND (o.stamp,o.acquisition_order,0,o.seq)>(?,?,?,?) "
+                        f"{raw_retention}"
                         "ORDER BY o.stamp,o.acquisition_order,o.seq LIMIT ?",
                         (
                             *session.roles,
@@ -1365,6 +1398,7 @@ class HistoryStore:
                             end,
                             upper["observations"],
                             *position,
+                            *raw_cutoff,
                             limit,
                         ),
                     ).fetchall()
@@ -1527,13 +1561,18 @@ class HistoryStore:
                                 start,
                                 end,
                                 upper["discontinuities"],
-                                MAX_GAPS,
+                                MAX_GAPS + int(read_only),
                             ),
                         )
                     ]
                     if include_gaps
                     else []
                 )
+                if len(gaps) > MAX_GAPS:
+                    raise ExportLimitError("export_row_limit")
+                if read_only:
+                    for gap in gaps:
+                        validate_discontinuity(gap)
             next_cursor = session.cursor(merged[-1][0]) if more else None
             return [item[1] for item in merged], gaps, next_cursor
         except (ExportContinuityError, ExportLimitError):

@@ -3,10 +3,13 @@
 import asyncio
 import json
 import logging
+import sqlite3
 import uuid
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from homeassistant.core import callback, valid_entity_id
@@ -707,11 +710,10 @@ class HistoryRuntime:
         relative_time=True,
         cursor=None,
         single_file=False,
+        all_history=False,
     ):
-        from .history import ROLES
         from .history_export import (
             FILE_PAGE_SIZE,
-            KINDS,
             ExportContinuityError,
             ExportSession,
         )
@@ -729,21 +731,22 @@ class HistoryRuntime:
                     raise StorageError("storage_unavailable")
                 await self.transaction([], self._checkpoint(False))
                 if cursor is None:
-                    if start is None or end is None:
+                    if not all_history and (start is None or end is None):
                         raise ValueError("invalid_period")
                     snapshot = await self._job(
                         self.store.export_snapshot, dt_util.utcnow()
                     )
-                    session = ExportSession(
-                        utc(start),
-                        utc(end),
-                        ROLES if roles is None else roles,
-                        KINDS if kinds is None else kinds,
+                    session = ExportSession.from_snapshot(
+                        start,
+                        end,
+                        roles,
+                        kinds,
                         FILE_PAGE_SIZE if single_file else page_size,
                         format,
                         anonymize,
                         relative_time,
                         snapshot,
+                        all_history=all_history,
                     )
                     if single_file:
                         return (
@@ -767,3 +770,109 @@ class HistoryRuntime:
             raise
         finally:
             self.exporting = False
+
+    @asynccontextmanager
+    async def archive_download(
+        self,
+        start,
+        end,
+        *,
+        roles,
+        kinds,
+        format,
+        anonymize,
+        relative_time,
+        all_history,
+        version,
+        clock,
+        abandoned,
+        storage_entries=1,
+    ):
+        """Hold the writer gate only for a read transaction, never for compression."""
+        from . import history_archive as archive_module
+        from .history_export import (
+            ExportContinuityError,
+            ExportLimitError,
+            ExportSession,
+        )
+
+        if self.exporting:
+            raise ExportLimitError("export_busy")
+
+        def check_live():
+            if self.closed or abandoned():
+                raise ExportContinuityError("export_interrupted")
+            self.require_writable()
+
+        async def read_history(function, *args):
+            # The existing write gate closes on evidence of an invalid SQLite
+            # projection. Resource, continuity and spool failures are not such
+            # evidence. Call this only while holding the runtime lock.
+            try:
+                return await self._job(function, *args)
+            except (ExportContinuityError, ExportLimitError):
+                raise
+            except (StorageError, sqlite3.Error, OSError, ValueError) as error:
+                self._storage_failure("read_error", error)
+                raise StorageError("read_error") from error
+
+        archive = archive_module.HistoryArchive()
+        try:
+            self.exporting = True
+            try:
+                async with asyncio.timeout(archive_module.ARCHIVE_SECONDS):
+                    async with self.lock:
+                        check_live()
+                        snapshot = await read_history(
+                            partial(self.store.export_snapshot, read_only=True),
+                            dt_util.utcnow(),
+                        )
+                    session = ExportSession.from_snapshot(
+                        start,
+                        end,
+                        roles,
+                        kinds,
+                        archive_module.ARCHIVE_PAGE_SIZE,
+                        format,
+                        anonymize,
+                        relative_time,
+                        snapshot,
+                        all_history=all_history,
+                    )
+                    await self._job(
+                        archive.open,
+                        self.store.path.parent,
+                        storage_entries,
+                    )
+                    cursor = None
+                    for page in range(archive_module.ARCHIVE_PAGE_LIMIT):
+                        async with self.lock:
+                            check_live()
+                            items, gaps, cursor = await read_history(
+                                partial(
+                                    self.store.export_slice,
+                                    include_gaps=page == 0,
+                                    deadline=archive.deadline,
+                                    read_only=True,
+                                ),
+                                session,
+                                cursor,
+                            )
+                        await self._job(archive.append, session, items, gaps)
+                        if cursor is None:
+                            break
+                    else:
+                        raise ExportLimitError("export_row_limit")
+                    size = await self._job(
+                        partial(archive.finish, version=version, clock=clock), session
+                    )
+                    # Reset/reload cannot leave an old archive available for
+                    # acquisition after the runtime has stopped accepting exports.
+                    check_live()
+            except TimeoutError as error:
+                raise ExportLimitError("export_time_limit") from error
+            finally:
+                self.exporting = False
+            yield size, partial(self._job, archive.read)
+        finally:
+            await self._job(archive.close)

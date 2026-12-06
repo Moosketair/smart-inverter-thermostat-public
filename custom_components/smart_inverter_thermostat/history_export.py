@@ -78,6 +78,8 @@ class ExportPeriodError(ValueError):
 
 def export_period(selection, start, end, clock, time_zone, now):
     """Resolve elapsed shortcuts and wall clocks without guessing DST folds."""
+    if selection == "all":
+        return None, None
     if isinstance(selection, str) and selection in PRESET_HOURS:
         return now - timedelta(hours=PRESET_HOURS[selection]), now
     if selection not in (None, "custom") or clock not in ("local", "utc"):
@@ -132,7 +134,18 @@ class ExportSession:
     """One small immutable context per entry, authenticated opaque cursor."""
 
     def __init__(
-        self, start, end, roles, kinds, page_size, format, anonymize, relative, snapshot
+        self,
+        start,
+        end,
+        roles,
+        kinds,
+        page_size,
+        format,
+        anonymize,
+        relative,
+        snapshot,
+        *,
+        all_history=False,
     ):
         if (
             start > end
@@ -150,9 +163,45 @@ class ExportSession:
         self.page_size, self.format = page_size, format
         self.anonymize, self.relative = anonymize, relative
         self.snapshot = snapshot
+        self.all_history = all_history
         self.salt = secrets.token_hex(32)
         self.key = secrets.token_bytes(32)
         self.expires = time.monotonic() + SESSION_SECONDS
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        start,
+        end,
+        roles,
+        kinds,
+        page_size,
+        format,
+        anonymize,
+        relative,
+        snapshot,
+        *,
+        all_history=False,
+    ):
+        if all_history:
+            start = snapshot["retention_cutoff"]
+            end = utc(datetime.max.replace(tzinfo=UTC))
+        else:
+            if start is None or end is None:
+                raise ValueError("invalid_period")
+            start, end = utc(start), utc(end)
+        return cls(
+            start,
+            end,
+            ROLES if roles is None else roles,
+            KINDS if kinds is None else kinds,
+            page_size,
+            format,
+            anonymize,
+            relative,
+            snapshot,
+            all_history=all_history,
+        )
 
     def cursor(self, key):
         # Sign relative integer microseconds, not a base64-encoded UTC date:
@@ -229,7 +278,7 @@ class ExportSession:
         metadata = self.transform(
             {
                 "start": self.start,
-                "end": self.end,
+                "end": None if self.all_history else self.end,
                 "snapshot_at": self.snapshot["snapshot_at"],
                 "retention_cutoff": self.snapshot["retention_cutoff"],
             }
@@ -264,6 +313,11 @@ class ExportSession:
             gap_details_evicted=self.snapshot["gap_details_evicted"],
             privacy="thermal_patterns_may_identify_habits",
         )
+        if self.all_history:
+            metadata["relative_reference"] = (
+                "retention_cutoff" if self.relative else None
+            )
+            metadata["period"] = "all"
         return metadata
 
     def encode(self, items, gaps, next_cursor):
@@ -298,8 +352,12 @@ class ExportSession:
         return payload
 
     def _encode(self, records, gaps, next_cursor):
-        metadata = self.metadata(next_cursor)
         stream = _BoundedOutput()
+        self.write_rows(stream, self.metadata(next_cursor), records, gaps)
+        return stream.buffer.getvalue()
+
+    def write_rows(self, stream, metadata, records, gaps):
+        """Serialize legacy envelopes to either a bounded buffer or a ZIP member."""
 
         def dumps(value):
             return json.dumps(value, separators=(",", ":"), allow_nan=False)
@@ -363,4 +421,3 @@ class ExportSession:
                     {"record_type": "discontinuity"}
                     | {key: csv_value(value) for key, value in gap.items()}
                 )
-        return stream.buffer.getvalue()
